@@ -1,3 +1,5 @@
+#![deny(clippy::print_stdout)]
+
 pub mod catalog;
 pub mod cli;
 pub mod com_scope;
@@ -12,5 +14,6 @@ pub mod screens;
 pub mod server;
 pub mod server_params;
 pub mod suggest;
+pub mod tools;
 pub mod versions;
 pub mod xef;

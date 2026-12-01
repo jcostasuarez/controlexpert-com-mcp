@@ -48,6 +48,9 @@ pub struct ScreensExport {
     /// Also return every object with its raw description and variables.
     #[serde(default)]
     pub include_objects: bool,
+    /// Allow overwriting an existing destination `.XFM` file (default: false).
+    #[serde(default)]
+    pub overwrite: bool,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -594,7 +597,9 @@ fn is_empty_list(v: &Value) -> bool {
 }
 
 pub(crate) async fn export(server: &Server, p: ScreensExport) -> Result<Value> {
-    let path = xfm_path(&p.file_path, false)?;
+    let path = server
+        .path_policy
+        .resolve_write(&p.file_path, &["xfm"], p.overwrite)?;
     let mut scope = ComScope::new(server);
     let exported = async {
         let (_, _, module) = resolve_module(
@@ -626,21 +631,31 @@ pub(crate) async fn export(server: &Server, p: ScreensExport) -> Result<Value> {
 }
 
 pub(crate) async fn import(server: &Server, p: ScreensImport) -> Result<Value> {
+    server.path_policy.require_writable("ce_screens_import")?;
     let path = xfm_path(&p.file_path, true)?;
     let incoming = Xfm::read(&path)?;
     check_screens_only(&incoming, &p.module)?;
     let backup = match &p.backup_path {
-        Some(b) => xfm_path(b, false)?,
-        None => default_backup(&p.module)?,
+        Some(b) => {
+            let candidate = xfm_path(b, false)?;
+            if paths_refer_to_same_file(&candidate, &path) {
+                return Err(Error::invalid("backup_path must differ from file_path"));
+            }
+            server.path_policy.resolve_write(b, &["xfm"], false)?
+        }
+        None => {
+            let candidate = default_backup(&p.module)?;
+            if paths_refer_to_same_file(&candidate, &path) {
+                return Err(Error::invalid("backup_path must differ from file_path"));
+            }
+            candidate
+        }
     };
-    if paths_refer_to_same_file(&backup, &path) {
-        return Err(Error::invalid("backup_path must differ from file_path"));
-    }
     // Serialize the entire replace transaction (backup -> delete -> import /
     // partial-remnant cleanup + restore -> verify -> optional save -> release)
     // against all other COM calls and against graceful shutdown.
     server
-        .runtime
+        .require_runtime()?
         .exclusive(async {
             let mut scope = ComScope::new(server);
             let r = replace(&mut scope, &p, &path, &incoming, &backup).await;

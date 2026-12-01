@@ -6,6 +6,7 @@ pub mod doc;
 pub mod edit;
 pub mod model;
 pub mod parse;
+pub mod query;
 pub mod render;
 pub mod render_png;
 pub mod st_lint;

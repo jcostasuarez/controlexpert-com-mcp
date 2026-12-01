@@ -144,11 +144,9 @@ impl<'a> ComScope<'a> {
     /// (including the one in flight) to `Drop`.
     pub async fn release(mut self) {
         while let Some(handle) = self.held.last().cloned() {
-            let _ = self
-                .server
-                .runtime
-                .execute(Action::Release { handle })
-                .await;
+            if let Some(rt) = &self.server.runtime {
+                let _ = rt.execute(Action::Release { handle }).await;
+            }
             self.held.pop();
         }
     }
@@ -159,7 +157,9 @@ impl Drop for ComScope<'_> {
         if !self.held.is_empty() {
             let mut handles = std::mem::take(&mut self.held);
             handles.reverse();
-            self.server.runtime.release_detached(handles);
+            if let Some(rt) = &self.server.runtime {
+                rt.release_detached(handles);
+            }
         }
     }
 }

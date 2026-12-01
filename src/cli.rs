@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout)]
 //! Standalone CLI commands: `--doctor`, `--bench <path>`, and `check <path>`.
 
 use crate::{
@@ -114,6 +115,14 @@ pub fn run_doctor(cfg: &Config) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    run_doctor_with_profile(cfg, profile, profile_match)
+}
+
+pub fn run_doctor_with_profile(
+    cfg: &Config,
+    profile: Profile,
+    profile_match: ProfileMatch,
+) -> ExitCode {
     let catalog = match Catalog::load(profile.clone()) {
         Ok(c) => c,
         Err(e) => {

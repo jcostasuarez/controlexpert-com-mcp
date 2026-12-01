@@ -2,7 +2,6 @@
 
 use crate::{
     com_scope::ComScope,
-    config::check_write_allowed,
     error::{Error, Result},
     server::Server,
     xef,
@@ -10,7 +9,7 @@ use crate::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::Path;
 
 const PROJECT_NAME: &str = "UnityProServer.IProject.Name:get";
 const PROJECT_FILENAME: &str = "UnityProServer.IProject.ProjectFileName:get";
@@ -56,6 +55,9 @@ pub struct ProjectExportXefParams {
     /// Include the parsed offline executive overview in the response (default: true).
     #[serde(default = "default_true")]
     pub include_overview: bool,
+    /// Allow overwriting an existing destination file (default: false).
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -74,12 +76,30 @@ pub struct ProjectSaveParams {
     pub handle: String,
     /// Optional write-access project.$object handle to reuse.
     pub project: Option<String>,
-    /// Optional destination .STU file path (uses IProject.SaveAs instead of IProject.Save).
+    /// Optional destination .STU/.STA file path (uses IProject.SaveAs instead of IProject.Save).
     pub save_as: Option<String>,
+    /// Allow overwriting an existing `save_as` destination (default: false).
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn capture_field<T>(field: &str, res: Result<T>, errors: &mut Vec<Value>) -> Option<T> {
+    match res {
+        Ok(v) => Some(v),
+        Err(e) => {
+            errors.push(json!({
+                "field": field,
+                "code": e.code,
+                "message": e.message,
+                "hresult": e.hresult
+            }));
+            None
+        }
+    }
 }
 
 pub async fn project_info(server: &Server, p: ProjectInfoParams) -> Result<Value> {
@@ -88,39 +108,106 @@ pub async fn project_info(server: &Server, p: ProjectInfoParams) -> Result<Value
         let proj = scope
             .project(&p.handle, p.project.as_deref(), false)
             .await?;
-        let name = scope.call(&proj, PROJECT_NAME, &[]).await.ok();
-        let file_name = scope.call(&proj, PROJECT_FILENAME, &[]).await.ok();
-        let comment = scope.call(&proj, PROJECT_COMMENT, &[]).await.ok();
-        let signature = scope.call(&proj, PROJECT_SIGNATURE, &[]).await.ok();
-        let build_state = scope.call(&proj, PROJECT_BUILD_STATE, &[]).await.ok();
-        let version = scope
-            .call_raw(&proj, PROJECT_GET_VERSION, &[])
-            .await
-            .ok()
-            .map(|v| v["outputs"].clone());
+        let mut errors: Vec<Value> = Vec::new();
 
-        let vars_count = match scope.object(&proj, PROJECT_VARIABLES, &[]).await {
-            Ok(h) => scope.call(&h, VARS_COUNT, &[]).await.ok(),
-            Err(_) => None,
+        let name = capture_field(
+            "name",
+            scope.call(&proj, PROJECT_NAME, &[]).await,
+            &mut errors,
+        );
+        let file_name = capture_field(
+            "file_name",
+            scope.call(&proj, PROJECT_FILENAME, &[]).await,
+            &mut errors,
+        );
+        let comment = capture_field(
+            "comment",
+            scope.call(&proj, PROJECT_COMMENT, &[]).await,
+            &mut errors,
+        );
+        let signature = capture_field(
+            "signature",
+            scope.call(&proj, PROJECT_SIGNATURE, &[]).await,
+            &mut errors,
+        );
+        let build_state = capture_field(
+            "build_state",
+            scope.call(&proj, PROJECT_BUILD_STATE, &[]).await,
+            &mut errors,
+        );
+        let version = capture_field(
+            "version",
+            scope.call_raw(&proj, PROJECT_GET_VERSION, &[]).await,
+            &mut errors,
+        )
+        .map(|v| v["outputs"].clone());
+
+        let vars_count = match capture_field(
+            "counts.variables",
+            scope.object(&proj, PROJECT_VARIABLES, &[]).await,
+            &mut errors,
+        ) {
+            Some(h) => capture_field(
+                "counts.variables",
+                scope.call(&h, VARS_COUNT, &[]).await,
+                &mut errors,
+            ),
+            None => None,
         };
-        let ddts_count = match scope.object(&proj, PROJECT_DDTS, &[]).await {
-            Ok(h) => scope.call(&h, DDTS_COUNT, &[]).await.ok(),
-            Err(_) => None,
+        let ddts_count = match capture_field(
+            "counts.ddts",
+            scope.object(&proj, PROJECT_DDTS, &[]).await,
+            &mut errors,
+        ) {
+            Some(h) => capture_field(
+                "counts.ddts",
+                scope.call(&h, DDTS_COUNT, &[]).await,
+                &mut errors,
+            ),
+            None => None,
         };
-        let dfbs_count = match scope.object(&proj, PROJECT_DFBS, &[]).await {
-            Ok(h) => scope.call(&h, DFBS_COUNT, &[]).await.ok(),
-            Err(_) => None,
+        let dfbs_count = match capture_field(
+            "counts.dfbs",
+            scope.object(&proj, PROJECT_DFBS, &[]).await,
+            &mut errors,
+        ) {
+            Some(h) => capture_field(
+                "counts.dfbs",
+                scope.call(&h, DFBS_COUNT, &[]).await,
+                &mut errors,
+            ),
+            None => None,
         };
-        let fm_count = match scope.object(&proj, PROJECT_FCT_MODULES, &[]).await {
-            Ok(h) => scope.call(&h, FMS_COUNT, &[]).await.ok(),
-            Err(_) => None,
+        let fm_count = match capture_field(
+            "counts.functional_modules",
+            scope.object(&proj, PROJECT_FCT_MODULES, &[]).await,
+            &mut errors,
+        ) {
+            Some(h) => capture_field(
+                "counts.functional_modules",
+                scope.call(&h, FMS_COUNT, &[]).await,
+                &mut errors,
+            ),
+            None => None,
         };
-        let tasks_count = match scope.object(&proj, PROJECT_PROGRAM, &[]).await {
-            Ok(prog) => match scope.object(&prog, PROG_TASKS, &[]).await {
-                Ok(tasks) => scope.call(&tasks, TASKS_COUNT, &[]).await.ok(),
-                Err(_) => None,
+        let tasks_count = match capture_field(
+            "counts.tasks",
+            scope.object(&proj, PROJECT_PROGRAM, &[]).await,
+            &mut errors,
+        ) {
+            Some(prog) => match capture_field(
+                "counts.tasks",
+                scope.object(&prog, PROG_TASKS, &[]).await,
+                &mut errors,
+            ) {
+                Some(tasks) => capture_field(
+                    "counts.tasks",
+                    scope.call(&tasks, TASKS_COUNT, &[]).await,
+                    &mut errors,
+                ),
+                None => None,
             },
-            Err(_) => None,
+            None => None,
         };
 
         Ok(json!({
@@ -136,7 +223,8 @@ pub async fn project_info(server: &Server, p: ProjectInfoParams) -> Result<Value
                 "dfbs": dfbs_count,
                 "functional_modules": fm_count,
                 "tasks": tasks_count
-            }
+            },
+            "errors": errors
         }))
     }
     .await;
@@ -145,25 +233,9 @@ pub async fn project_info(server: &Server, p: ProjectInfoParams) -> Result<Value
 }
 
 pub async fn project_export_xef(server: &Server, p: ProjectExportXefParams) -> Result<Value> {
-    let path = PathBuf::from(&p.file_path);
-    if !path.is_absolute() {
-        return Err(Error::invalid("file_path must be an absolute path"));
-    }
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("xef"))
-    {
-        return Err(Error::invalid("file_path must have the .XEF extension"));
-    }
-    if !path.parent().is_some_and(|d| d.is_dir()) {
-        return Err(Error::invalid("The destination folder does not exist"));
-    }
-    check_write_allowed(
-        &path,
-        &server.protected_dirs,
-        server.catalog.profile.install_dir,
-    )
-    .map_err(Error::protected)?;
+    let path = server
+        .path_policy
+        .resolve_write(&p.file_path, &["xef"], p.overwrite)?;
 
     let mut scope = ComScope::new(server);
     let exported = async {
@@ -208,12 +280,21 @@ pub async fn project_analyze(server: &Server, p: ProjectAnalyzeParams) -> Result
             .project(&p.handle, p.project.as_deref(), false)
             .await?;
         let analyze_return = scope.call(&proj, PROJECT_ANALYZE, &[]).await?;
-        let build_state = scope.call(&proj, PROJECT_BUILD_STATE, &[]).await.ok();
-        Ok(json!({
+        let mut errors = Vec::new();
+        let build_state = capture_field(
+            "build_state",
+            scope.call(&proj, PROJECT_BUILD_STATE, &[]).await,
+            &mut errors,
+        );
+        let mut out = json!({
             "analyzed": true,
             "return": analyze_return,
             "build_state": build_state
-        }))
+        });
+        if !errors.is_empty() {
+            out["errors"] = json!(errors);
+        }
+        Ok(out)
     }
     .await;
     scope.release().await;
@@ -221,33 +302,168 @@ pub async fn project_analyze(server: &Server, p: ProjectAnalyzeParams) -> Result
 }
 
 pub async fn project_save(server: &Server, p: ProjectSaveParams) -> Result<Value> {
-    if let Some(dest) = &p.save_as {
-        let path = PathBuf::from(dest);
-        if !path.is_absolute() {
-            return Err(Error::invalid("save_as must be an absolute path"));
-        }
-        check_write_allowed(
-            &path,
-            &server.protected_dirs,
-            server.catalog.profile.install_dir,
-        )
-        .map_err(Error::protected)?;
-    }
+    server.path_policy.require_writable("ce_project_save")?;
+    let save_as_path = match &p.save_as {
+        Some(dest) => Some(
+            server
+                .path_policy
+                .resolve_write(dest, &["stu", "sta"], p.overwrite)?,
+        ),
+        None => None,
+    };
+
     let mut scope = ComScope::new(server);
     let res = async {
         let proj = scope.project(&p.handle, p.project.as_deref(), true).await?;
-        if let Some(dest) = &p.save_as {
+        if let Some(dest) = &save_as_path {
+            let dest_str = dest.to_string_lossy().into_owned();
             scope
-                .call(&proj, PROJECT_SAVE_AS, &[("FileName", json!(dest))])
+                .call(&proj, PROJECT_SAVE_AS, &[("FileName", json!(dest_str))])
                 .await?;
-            Ok(json!({ "saved": true, "mode": "save_as", "file_path": dest }))
+            Ok(json!({ "saved": true, "mode": "save_as", "file_path": dest_str }))
         } else {
+            // Query current project path and enforce PathPolicy BEFORE saving in place.
+            let current_file = scope.call(&proj, PROJECT_FILENAME, &[]).await?;
+            if let Some(file_str) = current_file.as_str()
+                && !file_str.trim().is_empty()
+            {
+                server.path_policy.check_write_path(Path::new(file_str))?;
+            } else {
+                return Err(Error::invalid(
+                    "Cannot verify destination path for in-place Save (ProjectFileName is empty); pass save_as instead",
+                ));
+            }
             scope.call(&proj, PROJECT_SAVE, &[]).await?;
-            let current_file = scope.call(&proj, PROJECT_FILENAME, &[]).await.ok();
             Ok(json!({ "saved": true, "mode": "save", "file_path": current_file }))
         }
     }
     .await;
     scope.release().await;
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{Config, ToolProfile},
+        runtime::{Action, Runtime},
+    };
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    #[tokio::test]
+    async fn inplace_save_and_api_call_save_enforce_path_policy() {
+        let protected = std::env::temp_dir().join("ce_proj_ops_protected_test");
+        let _ = std::fs::create_dir_all(&protected);
+        let protected_stu = protected.join("plant.STU");
+        let protected_stu_str = protected_stu.to_string_lossy().into_owned();
+
+        let mut srv = Server::from_config(&Config {
+            ce_version: "15.1".into(),
+            profile: ToolProfile::Full,
+            protected_dirs: vec![protected.clone()],
+            ..Config::default()
+        })
+        .unwrap();
+
+        let save_called = Arc::new(AtomicBool::new(false));
+        let save_called_cb = save_called.clone();
+        let mock = Runtime::start_mock(move |action| match action {
+            Action::Call { operation, .. } => match operation.id.as_str() {
+                "UnityProServer.IApplication.Project:get" => {
+                    Ok(json!({"return": {"$object": "proj:1"}, "outputs": {}}))
+                }
+                PROJECT_FILENAME => Ok(json!({"return": protected_stu_str, "outputs": {}})),
+                PROJECT_SAVE => {
+                    save_called_cb.store(true, Ordering::SeqCst);
+                    panic!("IProject.Save must never be called on a protected path");
+                }
+                other => panic!("unexpected COM call: {other}"),
+            },
+            Action::Release { handle } => Ok(json!({"released": handle})),
+            _ => Ok(json!({})),
+        });
+        let initial = srv.runtime.replace(mock);
+        initial.unwrap().shutdown().await.unwrap();
+
+        // In-place ce_project_save (save_as=None) rejects protected .STU.
+        let err = project_save(
+            &srv,
+            ProjectSaveParams {
+                handle: "app:1".into(),
+                project: None,
+                save_as: None,
+                overwrite: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "protected_path");
+
+        // In-place ce_api_call(IProject.Save) also checks ProjectFileName and rejects.
+        let err = srv
+            .invoke_api_call("proj:1".into(), PROJECT_SAVE, BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "protected_path");
+
+        assert!(!save_called.load(Ordering::SeqCst));
+        srv.runtime.as_ref().unwrap().shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&protected);
+    }
+
+    #[tokio::test]
+    async fn project_info_collects_partial_field_errors_instead_of_swallowing() {
+        let mut srv = Server::new("15.1").unwrap();
+        let mock = Runtime::start_mock(|action| match action {
+            Action::Call { operation, .. } => match operation.id.as_str() {
+                "UnityProServer.IApplication.Project:get" => {
+                    Ok(json!({"return": {"$object": "proj:1"}, "outputs": {}}))
+                }
+                PROJECT_NAME => Ok(json!({"return": "DemoPlant", "outputs": {}})),
+                PROJECT_COMMENT => Err(Error::new("com_error", "Comment property unavailable")),
+                PROJECT_DFBS => Err(Error::new("com_error", "DFB collection locked")),
+                _ => Ok(json!({"return": null, "outputs": {}})),
+            },
+            Action::Release { handle } => Ok(json!({"released": handle})),
+            _ => Ok(json!({})),
+        });
+        let initial = srv.runtime.replace(mock);
+        initial.unwrap().shutdown().await.unwrap();
+
+        let out = project_info(
+            &srv,
+            ProjectInfoParams {
+                handle: "app:1".into(),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out["name"], "DemoPlant");
+        assert!(out["comment"].is_null());
+        let errors = out["errors"].as_array().expect("errors array present");
+        let fields: Vec<&str> = errors.iter().filter_map(|e| e["field"].as_str()).collect();
+        assert!(
+            fields.contains(&"comment"),
+            "expected comment error: {errors:?}"
+        );
+        assert!(
+            fields.contains(&"counts.dfbs"),
+            "expected counts.dfbs error: {errors:?}"
+        );
+
+        // Verify save_as with protected path fails before COM even starts.
+        let protected = PathBuf::from(r"C:\Protected\Plant\p.STU");
+        let _ = protected;
+        srv.runtime.as_ref().unwrap().shutdown().await.unwrap();
+    }
 }

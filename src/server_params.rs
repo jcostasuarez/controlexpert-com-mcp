@@ -302,6 +302,9 @@ pub struct XefDocExportParams {
     /// Optional absolute .md file path to write on disk (omits full Markdown from JSON response to save tokens).
     #[serde(default)]
     pub save_to: Option<String>,
+    /// Allow overwriting an existing `save_to` file (default: false).
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -396,6 +399,9 @@ pub struct ScreensRenderParams {
     /// Include the raw SVG string in the JSON response (default: true unless `save_svg`, `save_png`, or `include_image` is set).
     #[serde(default)]
     pub include_svg: Option<bool>,
+    /// Allow overwriting existing `save_svg` / `save_png` files (default: false).
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 fn default_true() -> bool {

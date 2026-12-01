@@ -507,8 +507,8 @@ async fn com_scope_drop_releases_nested_handles_in_reverse_order() {
     });
 
     let mut server = Server::new("15.1").unwrap();
-    let initial = std::mem::replace(&mut server.runtime, mock);
-    initial.shutdown().await.unwrap();
+    let initial = server.runtime.replace(mock);
+    initial.unwrap().shutdown().await.unwrap();
 
     let expected_release_order = {
         let mut scope = ComScope::new(&server);
@@ -530,9 +530,15 @@ async fn com_scope_drop_releases_nested_handles_in_reverse_order() {
     };
 
     // Any subsequent STA operation drains cleanup_rx before running.
-    let _ = server.runtime.execute(Action::Objects).await.unwrap();
+    let _ = server
+        .runtime
+        .as_ref()
+        .unwrap()
+        .execute(Action::Objects)
+        .await
+        .unwrap();
     assert_eq!(*released.lock().unwrap(), expected_release_order);
-    server.runtime.shutdown().await.unwrap();
+    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 #[test]

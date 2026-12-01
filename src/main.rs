@@ -30,6 +30,12 @@ async fn main() -> ExitCode {
         }
     };
 
+    if let Some(bench_path) = cfg.bench.clone() {
+        return tokio::task::spawn_blocking(move || cli::run_bench(&cfg, &bench_path))
+            .await
+            .unwrap_or(ExitCode::FAILURE);
+    }
+
     let (resolved_profile, profile_match) = match Profile::resolve(&cfg.ce_version) {
         Ok(resolved) => resolved,
         Err(e) => {
@@ -48,18 +54,14 @@ async fn main() -> ExitCode {
     }
 
     if cfg.doctor {
-        return tokio::task::spawn_blocking(move || cli::run_doctor(&cfg))
-            .await
-            .unwrap_or(ExitCode::FAILURE);
+        return tokio::task::spawn_blocking(move || {
+            cli::run_doctor_with_profile(&cfg, resolved_profile, profile_match)
+        })
+        .await
+        .unwrap_or(ExitCode::FAILURE);
     }
 
-    if let Some(bench_path) = cfg.bench.clone() {
-        return tokio::task::spawn_blocking(move || cli::run_bench(&cfg, &bench_path))
-            .await
-            .unwrap_or(ExitCode::FAILURE);
-    }
-
-    let server = match Server::from_config(&cfg) {
+    let server = match Server::from_config_with_profile(&cfg, resolved_profile, profile_match) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error [{}]: {}", e.code, e.message);
@@ -68,11 +70,13 @@ async fn main() -> ExitCode {
     };
     let runtime = server.runtime.clone();
     eprintln!(
-        "{SERVER_NAME} {}: Control Expert {} ({}), profile={}, stdio transport, RMCP 3.12.0",
+        "{SERVER_NAME} {}: Control Expert {} ({}), profile={}, read_only={}, com_runtime={}, stdio transport, RMCP 3.12.0",
         env!("CARGO_PKG_VERSION"),
         server.catalog.profile.version,
         profile_match.as_str(),
-        cfg.profile.as_str()
+        cfg.profile.as_str(),
+        server.path_policy.is_read_only(),
+        runtime.is_some(),
     );
 
     let serving: Result<(), Box<dyn std::error::Error>> = async {
@@ -88,6 +92,16 @@ async fn main() -> ExitCode {
         Ok(())
     }
     .await;
+
+    let Some(runtime) = runtime else {
+        return match serving {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{SERVER_NAME}: MCP transport error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    };
 
     let hard_deadline = runtime
         .shutdown_timeout()

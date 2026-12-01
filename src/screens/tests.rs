@@ -270,8 +270,8 @@ async fn case_insensitive_and_canonical_backup_collision_is_rejected() {
         let mock = crate::runtime::Runtime::start_mock(|_| {
             panic!("COM must never be invoked when backup_path collides with file_path")
         });
-        let initial = std::mem::replace(&mut server.runtime, mock);
-        initial.shutdown().await.unwrap();
+        let initial = server.runtime.replace(mock);
+        initial.unwrap().shutdown().await.unwrap();
 
         let err = import(
             &server,
@@ -289,7 +289,7 @@ async fn case_insensitive_and_canonical_backup_collision_is_rejected() {
         .unwrap_err();
         assert_eq!(err.code, "invalid_arguments");
         assert!(err.message.contains("backup_path"));
-        server.runtime.shutdown().await.unwrap();
+        server.runtime.as_ref().unwrap().shutdown().await.unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -300,8 +300,8 @@ async fn mock_server(
 ) -> Server {
     let mut server = Server::new("15.1").unwrap();
     let mock = crate::runtime::Runtime::start_mock(handler);
-    let initial = std::mem::replace(&mut server.runtime, mock);
-    initial.shutdown().await.unwrap();
+    let initial = server.runtime.replace(mock);
+    initial.unwrap().shutdown().await.unwrap();
     server
 }
 
@@ -425,7 +425,7 @@ async fn replace_deletes_partial_remnant_before_restoring_backup_and_releases_ha
         vec!["mod:partial", "prog:1", "mod:orig", "mods:1", "proj:1"]
     );
 
-    server.runtime.shutdown().await.unwrap();
+    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -519,6 +519,6 @@ async fn replace_wraps_post_import_errors_and_uses_unique_temp_verify_file() {
         "input file mod.verify.XFM must never be overwritten or deleted"
     );
 
-    server.runtime.shutdown().await.unwrap();
+    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
