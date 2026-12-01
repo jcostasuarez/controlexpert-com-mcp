@@ -23,7 +23,6 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::c_void,
     mem::ManuallyDrop,
-    path::PathBuf,
     ptr,
     time::Instant,
     time::{SystemTime, UNIX_EPOCH},
@@ -151,7 +150,10 @@ impl State {
         error.details = Some(json!({
             "application_ready": false,
             "required_tool": "ce_session_start",
-            "note": "An IApplication reference held by this client and validated against Control Expert 15.1 is required. It works with or without a visible UI."
+            "note": format!(
+                "An IApplication reference held by this client and validated against Control Expert {} is required. It works with or without a visible UI.",
+                self.catalog.profile.version
+            )
         }));
         Err(error)
     }
@@ -265,16 +267,22 @@ impl State {
             ));
         }
         Ok(
-            json!({"version":"15.1","headless":true,"broker":broker,"application":app["return"],
+            json!({"version":self.catalog.profile.version,"headless":true,"broker":broker,"application":app["return"],
             "timings_ms":{"broker_activation":broker_ms,"application_open_or_create":opening_ms,"total":started.elapsed().as_millis()}}),
         )
     }
     fn probe(&self) -> Result<Value> {
-        let path = PathBuf::from(self.catalog.profile.install_dir).join("pserver.dll");
+        let discovered = crate::versions::discover_installations();
+        let path = self
+            .catalog
+            .profile
+            .resolved_install_dir()
+            .join("pserver.dll");
         let version = file_version(&path)?;
         Ok(
             json!({"platform":"windows","profile":self.catalog.profile.version,"installed_version":version,
             "compatible":self.catalog.profile.accepts_runtime_version(&version),"server_binary":path,
+            "discovered_installations":discovered,
             "open_objects":self.objects.len(),"com_apartment":"STA",
             "application_activation_tested":false,
             "compatibility_scope":"Only the installation and version of pserver.dll; does not verify that the Control Expert COM server can start."}),
@@ -286,8 +294,8 @@ impl State {
             return Err(Error::new(
                 "version_mismatch",
                 format!(
-                    "Profile 15.1 is incompatible with {}",
-                    p["installed_version"]
+                    "Profile {} is incompatible with {}",
+                    self.catalog.profile.version, p["installed_version"]
                 ),
             ));
         }
@@ -934,7 +942,10 @@ impl State {
         if !self.catalog.profile.accepts_runtime_version(&version) {
             return Err(Error::new(
                 "version_mismatch",
-                format!("The session returned Control Expert {version}; 15.1 is required"),
+                format!(
+                    "The session returned Control Expert {version}; {} is required",
+                    self.catalog.profile.version
+                ),
             ));
         }
         // An already managed application can have its read-only viewer open.

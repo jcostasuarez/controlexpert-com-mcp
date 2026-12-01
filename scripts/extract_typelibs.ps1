@@ -1,5 +1,21 @@
-param([string]$OutputPath = (Join-Path $env:TEMP 'controlexpert_typelibs_raw.json'))
+param(
+    [string]$Version = "15.1",
+    [string]$InstallDir = "",
+    [Alias('OutputPath')]
+    [string]$OutFile = ""
+)
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = "C:\Program Files (x86)\Schneider Electric\Control Expert $Version"
+}
+if ([string]::IsNullOrWhiteSpace($OutFile)) {
+    if ($Version -eq "15.1") {
+        $OutFile = Join-Path $env:TEMP 'controlexpert_typelibs_raw.json'
+    } else {
+        $slug = ($Version -replace '[^0-9A-Za-z]+', '_').Trim('_')
+        $OutFile = Join-Path $env:TEMP "controlexpert_${slug}_typelibs_raw.json"
+    }
+}
 # Reads type metadata only: does not instantiate Control Expert or connect to a PLC.
 Add-Type -TypeDefinition @'
 using System;
@@ -92,7 +108,7 @@ public static class TypeLibReader {
  }
 }
 '@
-$base = 'C:\Program Files (x86)\Schneider Electric\Control Expert 15.1'
+$base = $InstallDir
 $shared = 'C:\Program Files (x86)\Common Files\Schneider Electric Shared\Tlb'
 $paths = @('PSBroker.tlb','PServer.tlb','PSExe.tlb','PSNotify.tlb','PSRDtm.tlb','LibsetServer.tlb','SecurityServer.tlb','SecurityServerInternal.tlb','UnityFdtCatalogServer.tlb') | ForEach-Object { Join-Path $shared $_ }
 $paths += @((Join-Path $base 'PLC_Simulator\Logger.tlb'), (Join-Path $base 'CsConfigMgr.tlb'))
@@ -124,5 +140,5 @@ foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32,[Microsoft.Win32.
  } } }
  $root.Dispose()
 }
-@{libraries=$libs; discovery_failures=$failures; registration=$registration} | ConvertTo-Json -Depth 80 | Set-Content -LiteralPath $OutputPath -Encoding utf8
-Write-Output "Extracted $($libs.Count) libraries; $($failures.Count) unavailable resource candidates. Output: $OutputPath"
+@{version=$Version; install_dir=$base; libraries=$libs; discovery_failures=$failures; registration=$registration} | ConvertTo-Json -Depth 80 | Set-Content -LiteralPath $OutFile -Encoding utf8
+Write-Output "Extracted $($libs.Count) libraries for Control Expert $Version; $($failures.Count) unavailable resource candidates. Output: $OutFile"

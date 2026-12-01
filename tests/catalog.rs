@@ -1,4 +1,7 @@
-use controlexpert_com_mcp::{catalog::Catalog, versions::Profile};
+use controlexpert_com_mcp::{
+    catalog::Catalog,
+    versions::{Profile, ProfileMatch, discover_installations},
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -96,6 +99,54 @@ fn version_is_exact_not_a_prefix() {
         assert!(!p.accepts_runtime_version(invalid), "{invalid}");
     }
     assert!(Profile::select("16.0").is_err());
+}
+
+#[test]
+fn generic_accepts_runtime_version_on_synthetic_profile() {
+    let p = Profile {
+        version: "16.0",
+        major: 16,
+        minor: 0,
+        broker_progid: "PSBroker.PServerBroker.1",
+        install_dir: r"C:\Program Files (x86)\Schneider Electric\Control Expert 16.0",
+        catalog_json: "{}",
+    };
+    for valid in ["16.0", "V16.0 - 999", "16.00.1.0"] {
+        assert!(p.accepts_runtime_version(valid), "{valid}");
+    }
+    for invalid in ["16.10", "15.1"] {
+        assert!(!p.accepts_runtime_version(invalid), "{invalid}");
+    }
+}
+
+#[test]
+fn supported_versions_and_profile_resolve_contract() {
+    let supported = Profile::supported_versions();
+    assert_eq!(supported, &["15.1"]);
+    assert_eq!(Profile::all().len(), supported.len());
+
+    let (auto_profile, auto_match) = Profile::resolve("auto").unwrap();
+    assert!(supported.contains(&auto_profile.version));
+    let has_matching_install = discover_installations()
+        .iter()
+        .any(|inst| auto_profile.matches_installation(inst));
+    if has_matching_install {
+        assert_eq!(auto_match, ProfileMatch::Exact);
+    } else {
+        assert_eq!(auto_match, ProfileMatch::OfflineFallback);
+    }
+
+    let (upper_auto, _) = Profile::resolve("AUTO").unwrap();
+    assert_eq!(upper_auto.version, auto_profile.version);
+
+    let (exact, exact_match) = Profile::resolve("15.1").unwrap();
+    assert_eq!(exact.version, "15.1");
+    assert_eq!((exact.major, exact.minor), (15, 1));
+    assert_eq!(exact_match, ProfileMatch::Exact);
+
+    let err = Profile::resolve("15.2").unwrap_err();
+    assert_eq!(err.code, "unsupported_version");
+    assert!(err.message.contains("15.1"));
 }
 #[test]
 fn search_paginates_without_losing_contract_identity() {

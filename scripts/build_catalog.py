@@ -1,8 +1,11 @@
 """Build the documented catalog from extract_typelibs.ps1's read-only snapshot.
 
-Usage: python scripts/build_catalog.py [raw.json] [catalog.json]
+Usage:
+  python scripts/build_catalog.py [--version 15.1] [--install-dir DIR] [--input raw.json] [--output catalog.json]
+  python scripts/build_catalog.py [raw.json] [catalog.json]
 No third-party Python dependencies; no COM calls or project changes.
 """
+import argparse
 import collections
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -10,12 +13,36 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-RAW = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ['TEMP']) / 'controlexpert_typelibs_raw.json'
-OUT = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / 'control_expert_api_catalog.json'
+
+
+def _version_slug(version):
+    return re.sub(r'[^0-9A-Za-z]+', '_', version).strip('_')
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--version', default='15.1', help='Control Expert version (default: 15.1)')
+    parser.add_argument('--install-dir', default='', help='Control Expert installation directory (defaults to standard Program Files path for --version)')
+    parser.add_argument('--input', dest='input_path', default='', help='Path to raw JSON produced by extract_typelibs.ps1')
+    parser.add_argument('--output', dest='output_path', default='', help='Path to write the generated catalog JSON')
+    parser.add_argument('raw_pos', nargs='?', help='Legacy positional input path (overrides default if --input is omitted)')
+    parser.add_argument('out_pos', nargs='?', help='Legacy positional output path (overrides default if --output is omitted)')
+    return parser.parse_args()
+
+
+ARGS = parse_args()
+VERSION = ARGS.version
+SLUG = _version_slug(VERSION)
+TEMP_DIR = Path(os.environ.get('TEMP') or tempfile.gettempdir())
+DEFAULT_RAW = TEMP_DIR / ('controlexpert_typelibs_raw.json' if VERSION == '15.1' else f'controlexpert_{SLUG}_typelibs_raw.json')
+DEFAULT_OUT = ROOT / ('control_expert_api_catalog.json' if VERSION == '15.1' else f'control_expert_{SLUG}_api_catalog.json')
+RAW = Path(ARGS.input_path or ARGS.raw_pos) if (ARGS.input_path or ARGS.raw_pos) else DEFAULT_RAW
+OUT = Path(ARGS.output_path or ARGS.out_pos) if (ARGS.output_path or ARGS.out_pos) else DEFAULT_OUT
 raw = json.loads(RAW.read_text(encoding='utf-8-sig'))
+INSTALL_DIR = ARGS.install_dir or raw.get('install_dir') or rf'C:\Program Files (x86)\Schneider Electric\Control Expert {VERSION}'
 INFRA = {'QueryInterface', 'AddRef', 'Release', 'GetTypeInfoCount', 'GetTypeInfo', 'GetIDsOfNames', 'Invoke'}
 LIB_INFO = {
     'UnityProBroker': ('ude', 'Creation and retrieval of Control Expert sessions and authentication context.'),
@@ -417,7 +444,7 @@ while queue:
 
 for lib in libs:
     ln=lib['name']
-    category, summary=LIB_INFO[ln]
+    category, summary=LIB_INFO.get(ln, ('ude_extension', f'Type library {ln} detected in Control Expert {VERSION}.'))
     is_private=category in RESTRICTED_CATEGORIES
     lib_functions=[]
     real_file=Path(re.sub(r'\\\d+$','',lib['path']))
@@ -504,14 +531,14 @@ assert sum(t['declared_variable_count'] for l in libs for t in l['types']) == su
 assert not raw['discovery_failures'], raw['discovery_failures']
 catalog={
     'schema_version':'2.0.0',
-    'title':'EcoStruxure Control Expert 15.1 API catalog',
+    'title':f'EcoStruxure Control Expert {VERSION} API catalog',
     'surveyed_on':datetime.now(timezone(timedelta(hours=-3))).date().isoformat(), 'primary_language':'en',
-    'product':{'name':'EcoStruxure Control Expert','installed_version':'15.1',
-               'directory':'C:\\Program Files (x86)\\Schneider Electric\\Control Expert 15.1',
+    'product':{'name':'EcoStruxure Control Expert','installed_version':VERSION,
+               'directory':INSTALL_DIR,
                'technology':'COM/UDE (Unity Developer’s Edition)',
                'main_entry_point':'PSBroker.PServerBroker.1'},
     'scope':{
-        'includes':'Every specific member of the 17 surveyed type libraries: methods, property accessors, events, interfaces, coclasses, aliases and enumerations. Includes detected secondary extensions and auxiliary libraries.',
+        'includes':f'Every specific member of the {len(libraries)} surveyed type libraries: methods, property accessors, events, interfaces, coclasses, aliases and enumerations. Includes detected secondary extensions and auxiliary libraries.',
         'completeness':'Complete with respect to the libraries listed in this file. It does not guarantee every possible interface of every Control Expert version or optional component.',
         'excludes':['Internal functions without COM metadata; arbitrary native DLL exports.',
                     'Every third-party COM library installed by FDT/DTM.',
@@ -548,9 +575,9 @@ catalog={
     'verification':{'extraction_errors':raw['discovery_failures'], 'unique_ids':True,
                     'member_count_vs_typelibs':'matches', 'constant_count_vs_typelibs':'matches',
                     'interface_function_references':'verified', 'business_invocations_performed':0},
-    'rebuild':{'step_1':'powershell -NoProfile -File scripts/extract_typelibs.ps1',
-               'step_2':'python scripts/build_catalog.py',
-               'requirements':'Windows, Control Expert 15.1 installed, Windows PowerShell with Add-Type and Python 3; no additional Python dependencies.'},
+    'rebuild':{'step_1':'powershell -NoProfile -File scripts/extract_typelibs.ps1' if VERSION == '15.1' else f'powershell -NoProfile -File scripts/extract_typelibs.ps1 -Version {VERSION}',
+               'step_2':'python scripts/build_catalog.py' if VERSION == '15.1' else f'python scripts/build_catalog.py --version {VERSION}',
+               'requirements':f'Windows, Control Expert {VERSION} installed, Windows PowerShell with Add-Type and Python 3; no additional Python dependencies.'},
 }
 OUT.write_text(json.dumps(catalog,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 print(json.dumps({'file':str(OUT),'bytes':OUT.stat().st_size,'summary':catalog['summary']},ensure_ascii=False,indent=2))

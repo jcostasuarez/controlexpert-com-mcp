@@ -4,20 +4,19 @@
 //! `IFctModule.Delete` removes everything attached to the module, which is why
 //! the import only accepts modules whose export holds nothing but screens.
 use crate::{
+    com_scope::ComScope,
     error::{Error, Result},
-    runtime::Action,
     server::Server,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const PROJECT: &str = "UnityProServer.IApplication.Project:get";
 const FCT_MODULES: &str = "UnityProServer.IProject.FctModules:get";
 const ITEM: &str = "UnityProServer.IFctModules.Item:method";
 const IMPORT: &str = "UnityProServer.IFctModules.ImportWithStrategy:method";
@@ -331,19 +330,20 @@ pub fn summary(xfm: &Xfm, include_objects: bool) -> Value {
         "messages":xfm.messages.len(),"foreign_content":xfm.foreign})
 }
 
-/// Names of the screens whose editable content differs.
+/// Names of the screens whose editable content differs, each once and sorted,
+/// followed by `<messages>` when the message tables differ.
 pub fn differences(expected: &Xfm, actual: &Xfm) -> Vec<String> {
     let (a, b) = (expected.normalized_screens(), actual.normalized_screens());
-    let mut names: Vec<String> = a
+    let changed: BTreeSet<&str> = a
         .iter()
         .filter(|s| !b.contains(s))
         .chain(b.iter().filter(|s| !a.contains(s)))
-        .map(|s| s.name().to_owned())
+        .map(Screen::name)
         .collect();
+    let mut names: Vec<String> = changed.into_iter().map(str::to_owned).collect();
     if expected.messages != actual.messages {
         names.push("<messages>".into());
     }
-    names.dedup();
     names
 }
 
@@ -397,94 +397,31 @@ fn path_arg(path: &Path) -> Value {
     json!(path.to_string_lossy())
 }
 
-/// Every handle obtained here is released at the end, success or not; the
-/// caller only keeps the application handle it passed in.
-struct Scope<'a> {
-    server: &'a Server,
-    held: Vec<String>,
+/// Returns `(project, top-level collection, module)`. A caller's project is
+/// used as is and stays owned by the caller.
+async fn resolve_module(
+    scope: &mut ComScope<'_>,
+    app: &str,
+    project: Option<&str>,
+    name: &str,
+    write: bool,
+) -> Result<(String, String, String)> {
+    let project = scope.project(app, project, write).await?;
+    let modules = scope.object(&project, FCT_MODULES, &[]).await?;
+    let module = module_item(scope, &modules, name).await?;
+    Ok((project, modules, module))
 }
-impl<'a> Scope<'a> {
-    fn new(server: &'a Server) -> Self {
-        Self {
-            server,
-            held: Vec::new(),
-        }
-    }
-    async fn call(&mut self, handle: &str, api_id: &str, args: &[(&str, Value)]) -> Result<Value> {
-        let args = args
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
-            .collect();
-        let mut out = self.server.invoke(handle.to_owned(), api_id, args).await?;
-        if let Some(h) = out["return"]["$object"].as_str() {
-            self.held.push(h.to_owned());
-        }
-        Ok(out["return"].take())
-    }
-    async fn object(
-        &mut self,
-        handle: &str,
-        api_id: &str,
-        args: &[(&str, Value)],
-    ) -> Result<String> {
-        let r = self.call(handle, api_id, args).await?;
-        r["$object"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| Error::new("unexpected_result", format!("{api_id} returned no object")))
-    }
-    /// Returns (project, top-level collection, module). A caller's project is
-    /// used as is and stays owned by the caller.
-    async fn module(
-        &mut self,
-        app: &str,
-        project: Option<&str>,
-        name: &str,
-        write: bool,
-    ) -> Result<(String, String, String)> {
-        let project = match project {
-            Some(p) => p.to_owned(),
-            None => {
-                let token: &[(&str, Value)] = if write {
-                    &[("lWriteAccessToken", json!(1))]
-                } else {
-                    &[]
-                };
-                self.object(app, PROJECT, token).await.map_err(|mut e| {
-                    if write {
-                        e.message = format!(
-                            "{} If this client already holds a write-access IProject, pass it as project.",
-                            e.message
-                        );
-                    }
-                    e
-                })?
-            }
-        };
-        let modules = self.object(&project, FCT_MODULES, &[]).await?;
-        let module = self.item(&modules, name).await?;
-        Ok((project, modules, module))
-    }
-    async fn item(&mut self, modules: &str, name: &str) -> Result<String> {
-        self.object(modules, ITEM, &[("FctModuleName", json!(name))])
-            .await
-            .map_err(|mut e| {
-                e.message = format!(
-                    "Could not get the top-level functional module {name}: {}",
-                    e.message
-                );
-                e
-            })
-    }
-    async fn release(self) {
-        for handle in self.held.into_iter().rev() {
-            let _ = self
-                .server
-                .runtime
-                .execute(Action::Release { handle })
-                .await;
-        }
-    }
+async fn module_item(scope: &mut ComScope<'_>, modules: &str, name: &str) -> Result<String> {
+    scope
+        .object(modules, ITEM, &[("FctModuleName", json!(name))])
+        .await
+        .map_err(|mut e| {
+            e.message = format!(
+                "Could not get the top-level functional module {name}: {}",
+                e.message
+            );
+            e
+        })
 }
 fn is_empty_list(v: &Value) -> bool {
     v.is_null() || v.as_array().is_some_and(Vec::is_empty)
@@ -492,11 +429,16 @@ fn is_empty_list(v: &Value) -> bool {
 
 pub(crate) async fn export(server: &Server, p: ScreensExport) -> Result<Value> {
     let path = xfm_path(&p.file_path, false)?;
-    let mut scope = Scope::new(server);
+    let mut scope = ComScope::new(server);
     let exported = async {
-        let (_, _, module) = scope
-            .module(&p.handle, p.project.as_deref(), &p.module, false)
-            .await?;
+        let (_, _, module) = resolve_module(
+            &mut scope,
+            &p.handle,
+            p.project.as_deref(),
+            &p.module,
+            false,
+        )
+        .await?;
         scope
             .call(&module, EXPORT, &[("FileNameToExport", path_arg(&path))])
             .await
@@ -528,21 +470,20 @@ pub(crate) async fn import(server: &Server, p: ScreensImport) -> Result<Value> {
     if backup == path {
         return Err(Error::invalid("backup_path must differ from file_path"));
     }
-    let mut scope = Scope::new(server);
+    let mut scope = ComScope::new(server);
     let r = replace(&mut scope, &p, &path, &incoming, &backup).await;
     scope.release().await;
     r
 }
 async fn replace(
-    scope: &mut Scope<'_>,
+    scope: &mut ComScope<'_>,
     p: &ScreensImport,
     path: &Path,
     incoming: &Xfm,
     backup: &Path,
 ) -> Result<Value> {
-    let (project, modules, module) = scope
-        .module(&p.handle, p.project.as_deref(), &p.module, true)
-        .await?;
+    let (project, modules, module) =
+        resolve_module(scope, &p.handle, p.project.as_deref(), &p.module, true).await?;
     scope
         .call(&module, EXPORT, &[("FileNameToExport", path_arg(backup))])
         .await?;
@@ -603,7 +544,7 @@ async fn replace(
         );
         return Err(e);
     }
-    let imported = scope.item(&modules, &p.module).await?;
+    let imported = module_item(scope, &modules, &p.module).await?;
     let verify_path = backup.with_extension("verify.XFM");
     scope
         .call(

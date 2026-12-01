@@ -1,5 +1,6 @@
 use crate::{
     error::{Error, Result},
+    suggest::format_suggestions,
     versions::Profile,
 };
 use serde::{Deserialize, Serialize};
@@ -155,22 +156,39 @@ impl Catalog {
         Ok(cat)
     }
     pub fn operation(&self, id: &str) -> Result<&Operation> {
-        self.operations
-            .get(id)
-            .ok_or_else(|| Error::new("api_not_found", format!("Unknown API: {id}")))
+        self.operations.get(id).ok_or_else(|| {
+            let sug = format_suggestions(id, self.operations.keys());
+            Error::new("api_not_found", format!("Unknown API: {id}{sug}"))
+        })
     }
     pub fn interface(&self, id: &str) -> Result<&Interface> {
-        self.interfaces
-            .get(id)
-            .ok_or_else(|| Error::new("interface_not_found", format!("Unknown interface: {id}")))
+        self.interfaces.get(id).ok_or_else(|| {
+            let sug = format_suggestions(id, self.interfaces.keys());
+            Error::new(
+                "interface_not_found",
+                format!("Unknown interface: {id}{sug}"),
+            )
+        })
     }
     pub fn coclass(&self, id: &str) -> Result<&Value> {
-        self.document["coclasses"]
-            .as_array()
+        let classes = self.document["coclasses"].as_array();
+        classes
             .into_iter()
             .flatten()
             .find(|c| c["id"] == id)
-            .ok_or_else(|| Error::new("class_not_found", format!("Uncatalogued coclass: {id}")))
+            .ok_or_else(|| {
+                let sug = format_suggestions(
+                    id,
+                    classes
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["id"].as_str()),
+                );
+                Error::new(
+                    "class_not_found",
+                    format!("Uncatalogued coclass: {id}{sug}"),
+                )
+            })
     }
     pub fn resolve_type(&self, t: &Type) -> Result<Type> {
         let mut result = t.clone();
@@ -202,13 +220,20 @@ impl Catalog {
             .enums
             .get(&id)
             .ok_or_else(|| Error::invalid(format!("{id} is not a known enumeration")))?;
-        e["values"]
-            .as_array()
-            .into_iter()
+        let vals = e["values"].as_array();
+        vals.into_iter()
             .flatten()
             .find(|v| v["name"] == name)
             .map(|v| v["value"].clone())
-            .ok_or_else(|| Error::invalid(format!("Unknown value {name} for {id}")))
+            .ok_or_else(|| {
+                let sug = format_suggestions(
+                    name,
+                    vals.into_iter()
+                        .flatten()
+                        .filter_map(|v| v["name"].as_str()),
+                );
+                Error::invalid(format!("Unknown value {name} for {id}{sug}"))
+            })
     }
     pub fn invocation_reason(&self, op: &Operation) -> Option<String> {
         if op.kind == "event" {
@@ -262,7 +287,16 @@ impl Catalog {
                 .parameters
                 .iter()
                 .find(|p| p.name == *name)
-                .ok_or_else(|| Error::invalid(format!("Unknown parameter: {name}")))?;
+                .ok_or_else(|| {
+                    let sug = format_suggestions(
+                        name,
+                        op.parameters
+                            .iter()
+                            .filter(|p| p.is_input())
+                            .map(|p| p.name.as_str()),
+                    );
+                    Error::invalid(format!("Unknown parameter: {name}{sug}"))
+                })?;
             if !p.is_input() {
                 return Err(Error::invalid(format!(
                     "{name} is an output and is assigned automatically"

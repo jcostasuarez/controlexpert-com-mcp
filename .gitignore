@@ -1,5 +1,7 @@
 /target/
 /out/
+/dist/
+*.old.exe
 *.log
 __pycache__/
 *.pyc

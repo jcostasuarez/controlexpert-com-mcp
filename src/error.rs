@@ -6,6 +6,8 @@ pub struct Error {
     pub code: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hresult: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
@@ -16,15 +18,23 @@ impl Error {
         Self {
             code: code.into(),
             message: message.into(),
+            hint: default_hint(code).map(Into::into),
             hresult: None,
             details: None,
         }
+    }
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into().into_boxed_str());
+        self
     }
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new("invalid_arguments", message)
     }
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new("unsupported_operation", message)
+    }
+    pub fn protected(message: impl Into<String>) -> Self {
+        Self::new("protected_path", message)
     }
 
     /// Add recovery guidance without changing the original COM error or
@@ -68,12 +78,46 @@ impl Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+fn default_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "application_not_ready" => Some(
+            "Call ce_session_start first and keep its application.$object handle, or use offline ce_xef_* tools on a .XEF/.ZEF file.",
+        ),
+        "invalid_handle" => Some(
+            "Check active handles with ce_objects or start a new session with ce_session_start.",
+        ),
+        "operation_blocked" => Some(
+            "Check ce_info.execution_policy or ce_api_describe for the required startup CE_MCP_ALLOW_* environment variable.",
+        ),
+        "api_not_found" => Some(
+            "Search valid API IDs with ce_api_search (format: library.interface.member:method|get|put).",
+        ),
+        "interface_not_found" => {
+            Some("List interfaces with ce_catalog_list(section='interfaces').")
+        }
+        "enum_not_found" => Some("List enumerations with ce_catalog_list(section='enumerations')."),
+        "class_not_found" => Some("List coclasses with ce_catalog_list(section='coclasses')."),
+        "invalid_arguments" => Some(
+            "Check parameter names and types with ce_api_describe or inspect the project first.",
+        ),
+        "invalid_xef" | "invalid_xfm" => Some(
+            "Ensure the file is a valid Control Expert XML export (.XEF, .ZEF, .XFM, .XSY, .XVM, .XDD, .XDB, .XST, .XBD, .XLD).",
+        ),
+        "protected_path" => Some(
+            "Choose a destination path outside the Control Expert installation folder and any --protect directory.",
+        ),
+        "cancelled" => Some("The operation was cancelled by the MCP client before completion."),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 impl From<windows::core::Error> for Error {
     fn from(e: windows::core::Error) -> Self {
         Self {
             code: "com_error".into(),
             message: e.message(),
+            hint: None,
             hresult: Some(format!("0x{:08X}", e.code().0 as u32)),
             details: None,
         }

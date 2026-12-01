@@ -13,8 +13,176 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+
+
+SMOKE_XEF = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<FEFExchangeFile>
+  <fileHeader company="Schneider Automation" product="Control Expert V15.1" dateTime="date_and_time#2026-12-01-00:00:00" content="Project source file" DTDVersion="41"></fileHeader>
+  <contentHeader name="SmokeProject" version="0.0.1"></contentHeader>
+  <logicConf>
+    <resource resName="BMXP342020" resIdent="BMX P34 2020">
+      <taskDesc task="MAST" taskType="cyclic" valueType="0" maxExecTime="250">
+        <sectionDesc name="Main" FMId="00000001"></sectionDesc>
+      </taskDesc>
+    </resource>
+  </logicConf>
+  <dataBlock>
+    <variables name="RunCmd" typeName="BOOL"></variables>
+    <variables name="PumpOut" typeName="BOOL"></variables>
+  </dataBlock>
+  <program>
+    <identProgram name="Main" type="section" task="MAST"></identProgram>
+    <STSource>IF RunCmd THEN
+  PumpOut := TRUE;
+ELSE
+  PumpOut := FALSE;
+END_IF;
+</STSource>
+  </program>
+</FEFExchangeFile>
+"""
+
+
+def list_profile_tools(exe, profile, env, protocol, timeout):
+    proc = subprocess.Popen(
+        [str(exe), '--ce-version', '15.1', '--profile', profile],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+    )
+    q = queue.Queue()
+    err = []
+
+    def read_out():
+        for line in proc.stdout:
+            try:
+                q.put(json.loads(line))
+            except ValueError:
+                q.put(RuntimeError('Non-JSON stdout: ' + line))
+        q.put(RuntimeError('Server closed stdout'))
+
+    t_out = threading.Thread(target=read_out, daemon=True)
+    t_err = threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    def send_msg(msg):
+        proc.stdin.write(json.dumps(msg) + '\n')
+        proc.stdin.flush()
+
+    def recv_id(ident):
+        deadline = time.monotonic() + min(timeout, 30)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'Timed out waiting for response {ident} in --profile {profile}')
+            item = q.get(timeout=remaining)
+            if isinstance(item, Exception):
+                raise item
+            if item.get('id') == ident:
+                assert 'error' not in item, item
+                return item['result']
+
+    try:
+        send_msg({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': protocol,
+                'capabilities': {},
+                'clientInfo': {'name': 'controlexpert-smoke-profile', 'version': '1.0'},
+            },
+        })
+        recv_id(1)
+        send_msg({'jsonrpc': '2.0', 'method': 'notifications/initialized', 'params': {}})
+        send_msg({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}})
+        tools = recv_id(2)['tools']
+        return {tool['name'] for tool in tools}
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+        t_out.join(timeout=1)
+        t_err.join(timeout=1)
+        if proc.returncode:
+            raise RuntimeError(f'--profile {profile} server exit {proc.returncode}: ' + ''.join(err))
+
+
+def fetch_auto_ce_info(exe, env, protocol, timeout):
+    proc = subprocess.Popen(
+        [str(exe), '--ce-version', 'auto'],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+    )
+    q = queue.Queue()
+    err = []
+
+    def read_out():
+        for line in proc.stdout:
+            try:
+                q.put(json.loads(line))
+            except ValueError:
+                q.put(RuntimeError('Non-JSON stdout: ' + line))
+        q.put(RuntimeError('Server closed stdout'))
+
+    t_out = threading.Thread(target=read_out, daemon=True)
+    t_err = threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    def send_msg(msg):
+        proc.stdin.write(json.dumps(msg) + '\n')
+        proc.stdin.flush()
+
+    def recv_id(ident):
+        deadline = time.monotonic() + min(timeout, 30)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'Timed out waiting for response {ident} in --ce-version auto')
+            item = q.get(timeout=remaining)
+            if isinstance(item, Exception):
+                raise item
+            if item.get('id') == ident:
+                assert 'error' not in item, item
+                return item['result']
+
+    try:
+        send_msg({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': protocol,
+                'capabilities': {},
+                'clientInfo': {'name': 'controlexpert-smoke-auto', 'version': '1.0'},
+            },
+        })
+        recv_id(1)
+        send_msg({'jsonrpc': '2.0', 'method': 'notifications/initialized', 'params': {}})
+        send_msg({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'ce_info', 'arguments': {}}})
+        res = recv_id(2)
+        assert not res.get('isError'), res
+        value = res.get('structuredContent')
+        assert value is not None, res
+        return value
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+        t_out.join(timeout=1)
+        t_err.join(timeout=1)
+        if proc.returncode:
+            raise RuntimeError(f'--ce-version auto server exit {proc.returncode}: ' + ''.join(err))
 
 
 def main():
@@ -110,15 +278,33 @@ def main():
         ready = True
         tools = send('tools/list', {})['tools']
         names = {tool['name'] for tool in tools}
-        assert len(names) == 18 and {'ce_screens_export', 'ce_screens_import', 'ce_session_start', 'ce_viewer_open', 'ce_api_call', 'ce_catalog_list', 'ce_probe', 'ce_runtime_status'} <= names, names
+        assert len(names) == 43 and {
+            'ce_screens_export', 'ce_screens_import', 'ce_screens_inspect', 'ce_screens_render',
+            'ce_session_start', 'ce_viewer_open', 'ce_api_call', 'ce_catalog_list', 'ce_probe', 'ce_runtime_status',
+            'ce_project_info', 'ce_project_export_xef', 'ce_project_analyze', 'ce_project_save',
+            'ce_xef_overview', 'ce_xef_variables', 'ce_xef_sections', 'ce_xef_validate', 'ce_xef_xsd_validate',
+            'ce_xef_batch', 'ce_xef_diff', 'ce_xef_doc_export'
+        } <= names, names
+        resources = send('resources/list', {})['resources']
+        assert len(resources) == 3
+        guide = send('resources/read', {'uri': 'ce://guide/offline-xef'})
+        assert 'ce_xef_overview' in guide['contents'][0]['text']
+        prompts = send('prompts/list', {})['prompts']
+        assert len(prompts) == 5
+        prompt = send('prompts/get', {'name': 'audit_plc_project', 'arguments': {'path': 'C:\\proj\\Plant.xef'}})
+        assert 'ce_xef_validate' in prompt['messages'][0]['content']['text']
+        lint_snip = call('ce_xef_st_lint', {'code': 'IF x THEN\n  y := 1;\nEND_IF;'})
+        assert lint_snip['result']['errors'] == 0, lint_snip
+        checks.append('43 tools, 3 MCP resources, 5 MCP prompts and offline ST lint')
         info = call('ce_info')
-        assert info['sdk'] == 'RMCP 3.5.1' and info['selected_version'] == '15.1', info
+        assert info['sdk'] == 'RMCP 3.12.0' and info['selected_version'] == '15.1', info
+        assert info['profile'] == 'full' and info['exposed_tools'] == 43, info
         assert info['catalog']['functions_and_accessors'] == 1277
         assert 'Schneider' in info['disclaimer']
         for capability in ['allow_build', 'allow_plc_connection', 'allow_plc_write', 'allow_security_admin', 'allow_private_apis']:
             assert info['execution_policy'][capability] is False, info['execution_policy']
         assert info['execution_policy']['headless_start_required'] is True
-        checks.append('initialize, discovery and RMCP 3.5.1 metadata')
+        checks.append('initialize, discovery and RMCP 3.12.0 metadata')
         status = call('ce_runtime_status')
         assert status['accepting_requests'] and status['worker_running']
         assert status['queued_operations'] == 0 and status['active_operation'] is None, status
@@ -126,7 +312,55 @@ def main():
         assert info['lifecycle']['application_gate'] is True
         assert status['application_ready'] is False
         checks.append('runtime status without COM roundtrip and lifecycle metadata')
-        rejected=subprocess.run([str(args.exe.resolve()),'--ce-version','15.2'],capture_output=True,text=True,encoding='utf-8',timeout=5)
+        exe_path = args.exe.resolve()
+        offline_names = list_profile_tools(exe_path, 'offline', policy_env, args.protocol, args.request_timeout)
+        assert len(offline_names) == 27, offline_names
+        assert 'ce_session_start' not in offline_names and 'ce_api_call' not in offline_names, offline_names
+        assert {'ce_xef_xsd_validate', 'ce_xef_overview'} <= offline_names, offline_names
+        compact_names = list_profile_tools(exe_path, 'compact', policy_env, args.protocol, args.request_timeout)
+        assert len(compact_names) == 17, compact_names
+        assert 'ce_xef_xsd_validate' in compact_names, compact_names
+        checks.append('offline (27 tools) and compact (17 tools) profiles')
+        doctor = subprocess.run([str(exe_path), '--ce-version', '15.1', '--doctor', '--json'], env=policy_env,
+                                capture_output=True, text=True, encoding='utf-8', timeout=30)
+        assert doctor.returncode in (0, 1), (doctor.returncode, doctor.stderr)
+        doctor_report = json.loads(doctor.stdout)
+        assert doctor_report.get('offline_ready') is True, doctor_report
+        for key in ('catalog', 'installation', 'discovered_installations'):
+            assert key in doctor_report, doctor_report
+        assert isinstance(doctor_report['discovered_installations'], list), doctor_report
+        checks.append('--doctor --json reports offline_ready, catalog, installation and discovered_installations')
+        auto_info = fetch_auto_ce_info(exe_path, policy_env, args.protocol, args.request_timeout)
+        assert isinstance(auto_info.get('supported_versions'), list) and '15.1' in auto_info['supported_versions'], auto_info
+        assert auto_info.get('selected_version') in auto_info['supported_versions'], auto_info
+        auto_doctor = subprocess.run([str(exe_path), '--ce-version', 'auto', '--doctor', '--json'], env=policy_env,
+                                     capture_output=True, text=True, encoding='utf-8', timeout=30)
+        assert auto_doctor.returncode in (0, 1), (auto_doctor.returncode, auto_doctor.stderr)
+        auto_doctor_report = json.loads(auto_doctor.stdout)
+        assert auto_doctor_report.get('offline_ready') is True, auto_doctor_report
+        assert isinstance(auto_doctor_report.get('supported_versions'), list) and '15.1' in auto_doctor_report['supported_versions'], auto_doctor_report
+        assert auto_doctor_report.get('ce_profile') in auto_doctor_report['supported_versions'], auto_doctor_report
+        checks.append('--ce-version auto starts cleanly (ce_info + --doctor --json report supported_versions and resolved profile)')
+        temp_xef = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.xef', encoding='utf-8', delete=False) as tf:
+                tf.write(SMOKE_XEF)
+                temp_xef = Path(tf.name)
+            sarif_run = subprocess.run([str(exe_path), 'check', str(temp_xef), '--format', 'sarif'], env=policy_env,
+                                       capture_output=True, text=True, encoding='utf-8', timeout=30)
+            assert sarif_run.returncode == 0, (sarif_run.returncode, sarif_run.stdout, sarif_run.stderr)
+            sarif = json.loads(sarif_run.stdout)
+            assert sarif.get('version') == '2.1.0', sarif
+            bench_run = subprocess.run([str(exe_path), '--bench', str(temp_xef), '--json'], env=policy_env,
+                                       capture_output=True, text=True, encoding='utf-8', timeout=30)
+            assert bench_run.returncode == 0, (bench_run.returncode, bench_run.stdout, bench_run.stderr)
+            bench = json.loads(bench_run.stdout)
+            assert bench['timings_ms']['warm_cache_hit'] is True, bench
+        finally:
+            if temp_xef is not None:
+                temp_xef.unlink(missing_ok=True)
+        checks.append('CLI check --format sarif (SARIF 2.1.0) and --bench --json (warm cache hit)')
+        rejected=subprocess.run([str(exe_path),'--ce-version','15.2'],capture_output=True,text=True,encoding='utf-8',timeout=5)
         assert rejected.returncode != 0 and not rejected.stdout and 'unsupported_version' in rejected.stderr
         checks.append('unsupported Control Expert versions fail before serving MCP')
         first = call('ce_api_search', {'query': 'BuildAll', 'interface': 'UnityProServer.IProject', 'limit': 1})
