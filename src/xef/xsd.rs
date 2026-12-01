@@ -3,7 +3,14 @@
 use crate::error::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::Path;
+
+/// Default subprocess timeout (in seconds) for PowerShell/.NET XSD validation.
+pub const DEFAULT_XSD_TIMEOUT_SECS: u64 = 30;
+
+/// Environment variable overriding the XSD validation subprocess timeout (in seconds).
+pub const XSD_TIMEOUT_ENV: &str = "CE_XSD_TIMEOUT_SECS";
 
 /// A single XSD validation error or warning reported by `.NET XmlSchemaSet`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -76,17 +83,235 @@ pub fn validate_against_xsd(file_path: &Path, schema_dir: &Path) -> Result<XsdVa
     }
 }
 
+/// Extracts the local name of the root XML element via lightweight prefix scanning
+/// without building a full DOM.
+pub fn extract_root_tag(xml: &str) -> Result<String> {
+    let mut rest = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Err(Error::new(
+                "invalid_xef",
+                "XML parse error: unexpected end of document before root element",
+            ));
+        }
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return Err(Error::new(
+                    "invalid_xef",
+                    "XML parse error: unterminated XML comment before root element",
+                ));
+            };
+            rest = &after[end + 3..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return Err(Error::new(
+                    "invalid_xef",
+                    "XML parse error: unterminated processing instruction before root element",
+                ));
+            };
+            rest = &after[end + 2..];
+            continue;
+        }
+        if rest.len() >= 9 && rest.as_bytes()[..9].eq_ignore_ascii_case(b"<!DOCTYPE") {
+            let after = skip_doctype(rest)?;
+            rest = after;
+            continue;
+        }
+        let Some(after_lt) = rest.strip_prefix('<') else {
+            return Err(Error::new(
+                "invalid_xef",
+                "XML parse error: expected `<` at start of root element",
+            ));
+        };
+        if after_lt.is_empty()
+            || after_lt.starts_with('/')
+            || after_lt.starts_with('!')
+            || after_lt.starts_with('?')
+        {
+            return Err(Error::new(
+                "invalid_xef",
+                "XML parse error: unexpected markup before root element",
+            ));
+        }
+
+        let name_end = after_lt
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(after_lt.len());
+        let raw_name = &after_lt[..name_end];
+        if raw_name.is_empty() {
+            return Err(Error::new(
+                "invalid_xef",
+                "XML parse error: empty root element tag name",
+            ));
+        }
+        let local_name = raw_name
+            .rsplit_once(':')
+            .map_or(raw_name, |(_, local)| local);
+        let mut chars = local_name.chars();
+        let valid_start = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_');
+        let valid_rest = chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if !valid_start || !valid_rest {
+            return Err(Error::new(
+                "invalid_xef",
+                format!("XML parse error: invalid root element tag `{raw_name}`"),
+            ));
+        }
+        return Ok(local_name.to_owned());
+    }
+}
+
+fn skip_doctype(s: &str) -> Result<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 9; // past "<!DOCTYPE"
+    let mut bracket_depth: usize = 0;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 && bytes[i..].starts_with(b"<!--") {
+            let Some(rel) = s[i + 4..].find("-->") else {
+                return Err(Error::new(
+                    "invalid_xef",
+                    "XML parse error: unterminated comment inside DOCTYPE",
+                ));
+            };
+            i += 4 + rel + 3;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 => return Ok(&s[i + 1..]),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    Err(Error::new(
+        "invalid_xef",
+        "XML parse error: unterminated DOCTYPE declaration",
+    ))
+}
+
+/// Ensures an extracted UTF-8 XML string does not declare a non-UTF-8 encoding
+/// (`UTF-16*`, `windows-1252`, `ISO-8859-1`, etc.) in its XML prolog before writing
+/// it to a temporary UTF-8 file for `.NET XmlReader`.
+pub fn normalize_utf8_prolog(xml: &str) -> Cow<'_, str> {
+    let stripped = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let lead_ws = stripped.len() - stripped.trim_start().len();
+    let trimmed = &stripped[lead_ws..];
+
+    if !trimmed.starts_with("<?xml")
+        || !trimmed
+            .as_bytes()
+            .get(5)
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        return Cow::Borrowed(stripped);
+    }
+    let Some(decl_end) = trimmed.find("?>") else {
+        return Cow::Borrowed(stripped);
+    };
+    if decl_end > 256 {
+        return Cow::Borrowed(stripped);
+    }
+    let decl = &trimmed[..decl_end];
+
+    // Find the `encoding` pseudo-attribute on a whitespace boundary.
+    let mut search_from = 5;
+    let enc_pos = loop {
+        let Some(rel) = decl[search_from..].find("encoding") else {
+            return Cow::Borrowed(stripped);
+        };
+        let pos = search_from + rel;
+        let prev_ok = decl.as_bytes()[pos - 1].is_ascii_whitespace();
+        let next_idx = pos + "encoding".len();
+        let next_ok = decl
+            .as_bytes()
+            .get(next_idx)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'=');
+        if prev_ok && next_ok {
+            break pos;
+        }
+        search_from = next_idx;
+    };
+
+    let after = &decl[enc_pos + "encoding".len()..];
+    let after_trim = after.trim_start();
+    let Some(after_eq) = after_trim.strip_prefix('=') else {
+        return Cow::Borrowed(stripped);
+    };
+    let after_eq_trim = after_eq.trim_start();
+    let Some(quote) = after_eq_trim
+        .chars()
+        .next()
+        .filter(|&c| c == '"' || c == '\'')
+    else {
+        return Cow::Borrowed(stripped);
+    };
+    let value_rest = &after_eq_trim[1..];
+    let Some(value_len) = value_rest.find(quote) else {
+        return Cow::Borrowed(stripped);
+    };
+    let value = &value_rest[..value_len];
+    if value.eq_ignore_ascii_case("utf-8") {
+        return Cow::Borrowed(stripped);
+    }
+
+    let value_start = value_rest.as_ptr() as usize - stripped.as_ptr() as usize;
+    let mut out = String::with_capacity(stripped.len() + 8);
+    out.push_str(&stripped[..value_start]);
+    out.push_str("UTF-8");
+    out.push_str(&stripped[value_start + value_len..]);
+    Cow::Owned(out)
+}
+
 #[cfg(windows)]
 const PS_XSD_VALIDATE_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+class LocalSchemaResolver : System.Xml.XmlUrlResolver {
+    [string]$AllowedDir
+    LocalSchemaResolver([string]$dir) {
+        $full = [System.IO.Path]::GetFullPath($dir)
+        if (-not $full.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+            $full = $full + [System.IO.Path]::DirectorySeparatorChar
+        }
+        $this.AllowedDir = $full
+    }
+    [object] GetEntity([Uri]$absoluteUri, [string]$role, [Type]$ofObjectToReturn) {
+        if ($null -eq $absoluteUri -or -not $absoluteUri.IsFile -or $absoluteUri.IsUnc) {
+            throw "Blocked non-local schema URI: $absoluteUri"
+        }
+        $localPath = [System.IO.Path]::GetFullPath($absoluteUri.LocalPath)
+        if (-not $localPath.StartsWith($this.AllowedDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Blocked schema URI outside schema directory: $localPath"
+        }
+        return ([System.Xml.XmlUrlResolver]$this).GetEntity($absoluteUri, $role, $ofObjectToReturn)
+    }
+}
 $issues = New-Object System.Collections.ArrayList
+$schemaDir = [System.IO.Path]::GetDirectoryName($env:CE_XSD_SCHEMA_PATH)
 $schemas = New-Object System.Xml.Schema.XmlSchemaSet
-$schemas.XmlResolver = New-Object System.Xml.XmlUrlResolver
+$schemas.XmlResolver = [LocalSchemaResolver]::new($schemaDir)
 [void]$schemas.Add($null, $env:CE_XSD_SCHEMA_PATH)
 $schemas.Compile()
+$schemas.XmlResolver = $null
 $settings = New-Object System.Xml.XmlReaderSettings
 $settings.ValidationType = [System.Xml.ValidationType]::Schema
 $settings.Schemas = $schemas
+$settings.XmlResolver = $null
 $settings.DtdProcessing = [System.Xml.DtdProcessing]::Ignore
 $settings.ValidationFlags = [System.Xml.Schema.XmlSchemaValidationFlags]::ReportValidationWarnings
 $handler = [System.Xml.Schema.ValidationEventHandler]{
@@ -105,11 +330,16 @@ $handler = [System.Xml.Schema.ValidationEventHandler]{
     })
 }
 $settings.add_ValidationEventHandler($handler)
-$reader = [System.Xml.XmlReader]::Create($env:CE_XSD_XML_PATH, $settings)
+$stream = [System.IO.File]::OpenRead($env:CE_XSD_XML_PATH)
 try {
-    while ($reader.Read()) {}
+    $reader = [System.Xml.XmlReader]::Create($stream, $settings)
+    try {
+        while ($reader.Read()) {}
+    } finally {
+        $reader.Close()
+    }
 } finally {
-    $reader.Close()
+    $stream.Close()
 }
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $payload = [ordered]@{ issues = @($issues.ToArray()) }
@@ -141,33 +371,8 @@ fn parse_ps_validation_output(stdout: &str) -> Result<Vec<XsdIssue>> {
     Ok(parsed.issues)
 }
 
-/// Ensures an extracted UTF-8 XML string does not declare UTF-16 in its XML prolog
-/// before writing it to a temporary UTF-8 file for `.NET XmlReader`.
-#[cfg(any(windows, test))]
-fn normalize_utf8_prolog(xml: &str) -> std::borrow::Cow<'_, str> {
-    let stripped = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-    let Some(prolog_end) = stripped.find("?>") else {
-        return std::borrow::Cow::Borrowed(stripped);
-    };
-    if !stripped.starts_with("<?xml") || prolog_end > 256 {
-        return std::borrow::Cow::Borrowed(stripped);
-    }
-    let prolog = &stripped[..prolog_end + 2];
-    let lower = prolog.to_ascii_lowercase();
-    if !lower.contains("utf-16") {
-        return std::borrow::Cow::Borrowed(stripped);
-    }
-    let mut updated = prolog.to_owned();
-    for needle in [
-        "UTF-16LE", "utf-16le", "UTF-16BE", "utf-16be", "UTF-16", "utf-16",
-    ] {
-        updated = updated.replace(needle, "UTF-8");
-    }
-    let mut out = String::with_capacity(stripped.len());
-    out.push_str(&updated);
-    out.push_str(&stripped[prolog_end + 2..]);
-    std::borrow::Cow::Owned(out)
-}
+#[cfg(windows)]
+static XSD_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(windows)]
 struct TempFileGuard {
@@ -182,19 +387,123 @@ impl Drop for TempFileGuard {
 }
 
 #[cfg(windows)]
+fn resolve_powershell_path() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let candidate = std::path::PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from("powershell.exe")
+}
+
+#[cfg(windows)]
+fn xsd_timeout() -> std::time::Duration {
+    let secs = std::env::var(XSD_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_XSD_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+#[cfg(windows)]
+fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            Error::new(
+                "xsd_validation_failed",
+                format!("Failed to launch PowerShell for XSD validation: {e}"),
+            )
+        })?;
+
+    // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks on large outputs.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(Error::new(
+                        "xsd_timeout",
+                        format!(
+                            "PowerShell XSD validation timed out after {}s (override via {XSD_TIMEOUT_ENV})",
+                            timeout.as_secs()
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(Error::new(
+                    "xsd_validation_failed",
+                    format!("Failed waiting for PowerShell XSD validator: {e}"),
+                ));
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(windows)]
 fn validate_against_xsd_windows(
     file_path: &Path,
     schema_dir: &Path,
 ) -> Result<XsdValidationReport> {
     use std::process::Command;
+    use std::sync::atomic::Ordering;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     let started = Instant::now();
     let loaded = super::parse::load_xml_from_path(file_path)?;
-    let xml_text = loaded.xml.strip_prefix('\u{feff}').unwrap_or(&loaded.xml);
-    let doc = roxmltree::Document::parse(xml_text)
-        .map_err(|e| Error::new("invalid_xef", format!("XML parse error: {e}")))?;
-    let root_tag = doc.root_element().tag_name().name().to_owned();
+    let root_tag = extract_root_tag(&loaded.xml)?;
 
     let schema_name = schema_for_root_tag(&root_tag).ok_or_else(|| {
         Error::new(
@@ -227,8 +536,9 @@ fn validate_against_xsd_windows(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
+        let seq = XSD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path =
-            std::env::temp_dir().join(format!("ce_xsd_{}_{nanos}.xef", std::process::id()));
+            std::env::temp_dir().join(format!("ce_xsd_{}_{seq}_{nanos}.xef", std::process::id()));
         let normalized = normalize_utf8_prolog(&loaded.xml);
         std::fs::write(&tmp_path, normalized.as_bytes()).map_err(|e| {
             Error::new(
@@ -247,22 +557,18 @@ fn validate_against_xsd_windows(
         file_path.to_path_buf()
     };
 
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            PS_XSD_VALIDATE_SCRIPT,
-        ])
-        .env("CE_XSD_XML_PATH", &xml_path_for_ps)
-        .env("CE_XSD_SCHEMA_PATH", &schema_path)
-        .output()
-        .map_err(|e| {
-            Error::new(
-                "xsd_validation_failed",
-                format!("Failed to launch powershell.exe for XSD validation: {e}"),
-            )
-        })?;
+    let ps_exe = resolve_powershell_path();
+    let mut cmd = Command::new(&ps_exe);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        PS_XSD_VALIDATE_SCRIPT,
+    ])
+    .env("CE_XSD_XML_PATH", &xml_path_for_ps)
+    .env("CE_XSD_SCHEMA_PATH", &schema_path);
+
+    let output = run_command_with_timeout(&mut cmd, xsd_timeout())?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -346,13 +652,43 @@ mod tests {
     }
 
     #[test]
-    fn normalize_utf8_prolog_rewrites_utf16_declaration_only() {
+    fn normalize_utf8_prolog_rewrites_any_non_utf8_encoding() {
         let utf16 = r#"<?xml version="1.0" encoding="UTF-16"?><FEFExchangeFile/>"#;
         assert_eq!(
             normalize_utf8_prolog(utf16).as_ref(),
             r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#
         );
+        let win1252 =
+            r#"<?xml version="1.0" encoding="windows-1252" standalone="yes"?><FEFExchangeFile/>"#;
+        assert_eq!(
+            normalize_utf8_prolog(win1252).as_ref(),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><FEFExchangeFile/>"#
+        );
+        let iso = "<?xml version='1.0' encoding = 'ISO-8859-1'?><FEFExchangeFile/>";
+        assert_eq!(
+            normalize_utf8_prolog(iso).as_ref(),
+            "<?xml version='1.0' encoding = 'UTF-8'?><FEFExchangeFile/>"
+        );
         let utf8 = r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#;
         assert_eq!(normalize_utf8_prolog(utf8).as_ref(), utf8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_command_with_timeout_kills_hung_subprocess() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        let ps = resolve_powershell_path();
+        let mut cmd = Command::new(&ps);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        let err = run_command_with_timeout(&mut cmd, Duration::from_millis(400))
+            .expect_err("hung process must time out");
+        assert_eq!(err.code, "xsd_timeout");
     }
 }

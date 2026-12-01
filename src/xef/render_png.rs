@@ -1,5 +1,6 @@
 //! Pure-Rust SVG to PNG rasterization using `resvg`.
 
+use super::render::{MAX_CANVAS_PIXELS, MAX_CANVAS_SIDE, validate_canvas_bounds};
 use crate::error::{Error, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -10,11 +11,17 @@ fn system_fontdb() -> &'static Arc<resvg::usvg::fontdb::Database> {
     FONTDB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
+        if db.is_empty() {
+            eprintln!(
+                "render_png: warning: no system fonts found; SVG <text> labels may be omitted in rasterized PNGs"
+            );
+        }
         Arc::new(db)
     })
 }
 
-/// Rasterizes an SVG document into PNG-encoded bytes.
+/// Rasterizes an SVG document into PNG-encoded bytes, enforcing canvas dimension and pixel limits
+/// before allocating a `Pixmap`.
 pub fn svg_to_png_bytes(svg: &str) -> Result<Vec<u8>> {
     let opts = resvg::usvg::Options {
         fontdb: Arc::clone(system_fontdb()),
@@ -24,7 +31,27 @@ pub fn svg_to_png_bytes(svg: &str) -> Result<Vec<u8>> {
     let tree = resvg::usvg::Tree::from_str(svg, &opts)
         .map_err(|e| Error::new("render_error", format!("Failed to parse SVG: {e}")))?;
 
-    let size = tree.size().to_int_size();
+    let raw_size = tree.size();
+    if !raw_size.width().is_finite()
+        || !raw_size.height().is_finite()
+        || raw_size.width() <= 0.0
+        || raw_size.height() <= 0.0
+        || raw_size.width() > MAX_CANVAS_SIDE as f32
+        || raw_size.height() > MAX_CANVAS_SIDE as f32
+    {
+        return Err(Error::new(
+            "render_error",
+            format!(
+                "Canvas size {}x{} exceeds maximum allowed bounds ({MAX_CANVAS_SIDE}px per side, {MAX_CANVAS_PIXELS} total pixels)",
+                raw_size.width(),
+                raw_size.height()
+            ),
+        ));
+    }
+
+    let size = raw_size.to_int_size();
+    validate_canvas_bounds(size.width(), size.height())?;
+
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(size.width(), size.height()).ok_or_else(|| {
             Error::new(

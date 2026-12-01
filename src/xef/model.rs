@@ -1,8 +1,10 @@
 //! Typed domain model for Control Expert XML exchange files (.XEF, .ZEF, .XSY, .XFM, .XDD, .XDB, etc.).
 
+use super::xref::CrossRefReport;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 /// Kind of Control Expert exchange file parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -410,6 +412,217 @@ pub struct ProjectDoc {
     pub animation_tables: Vec<AnimTable>,
     pub screens: Vec<ScreenDef>,
     pub settings: BTreeMap<String, String>,
-    /// Raw XML string (for fast in-memory edits and roundtrips).
-    pub raw_xml: String,
+    /// Lazily computed project-wide cross-reference report shared across callers.
+    pub(crate) cached_xref: OnceLock<Arc<CrossRefReport>>,
+}
+
+impl ProjectDoc {
+    /// Returns the cached project-wide cross-reference report, computing it on first access.
+    pub fn cross_references(&self) -> &Arc<CrossRefReport> {
+        self.cached_xref
+            .get_or_init(|| Arc::new(super::xref::build_cross_references(self)))
+    }
+
+    /// Estimates the in-memory footprint of this parsed document in bytes for cache budgeting.
+    pub fn approx_memory_bytes(&self) -> usize {
+        use std::mem::size_of;
+
+        fn opt_str_bytes(s: &Option<String>) -> usize {
+            s.as_ref().map_or(0, String::capacity)
+        }
+
+        fn var_bytes(v: &Variable) -> usize {
+            size_of::<Variable>()
+                + v.name.capacity()
+                + v.type_name.capacity()
+                + opt_str_bytes(&v.topological_address)
+                + opt_str_bytes(&v.comment)
+                + opt_str_bytes(&v.initial_value)
+                + v.attributes
+                    .iter()
+                    .map(|(k, val)| k.capacity() + val.capacity() + 64)
+                    .sum::<usize>()
+                + v.element_inits
+                    .iter()
+                    .map(|(k, val)| k.capacity() + val.capacity() + 64)
+                    .sum::<usize>()
+        }
+
+        fn section_body_bytes(b: &SectionBody) -> usize {
+            opt_str_bytes(&b.text)
+                + b.fbd_blocks.capacity() * size_of::<FbdBlock>()
+                + b.fbd_blocks
+                    .iter()
+                    .map(|blk| {
+                        blk.type_name.capacity()
+                            + opt_str_bytes(&blk.instance_name)
+                            + (blk.inputs.capacity() + blk.outputs.capacity()) * size_of::<FbdPin>()
+                    })
+                    .sum::<usize>()
+                + b.fbd_links.capacity() * size_of::<FbdLink>()
+                + b.ld_elements.capacity() * size_of::<LdContactOrCoil>()
+                + b.sfc_steps
+                    .iter()
+                    .map(|s| size_of::<String>() + s.capacity())
+                    .sum::<usize>()
+                + b.sfc_parts
+                    .iter()
+                    .map(|p| {
+                        size_of::<SfcPart>()
+                            + p.kind.capacity()
+                            + p.name.capacity()
+                            + p.language.capacity()
+                            + opt_str_bytes(&p.source)
+                            + section_body_bytes(&p.body)
+                    })
+                    .sum::<usize>()
+        }
+
+        let mut total = size_of::<Self>();
+        total += self.header.root_tag.capacity()
+            + opt_str_bytes(&self.header.company)
+            + opt_str_bytes(&self.header.product)
+            + opt_str_bytes(&self.header.content)
+            + opt_str_bytes(&self.header.file_date_time)
+            + opt_str_bytes(&self.header.project_name)
+            + opt_str_bytes(&self.header.project_version)
+            + opt_str_bytes(&self.header.project_date_time)
+            + opt_str_bytes(&self.header.comment)
+            + opt_str_bytes(&self.header.zef_xml_entry)
+            + self
+                .header
+                .zef_extra_entries
+                .iter()
+                .map(|s| size_of::<String>() + s.capacity())
+                .sum::<usize>();
+
+        total += opt_str_bytes(&self.hardware.plc_family)
+            + opt_str_bytes(&self.hardware.cpu_part_number)
+            + opt_str_bytes(&self.hardware.cpu_version)
+            + opt_str_bytes(&self.hardware.resource_name)
+            + opt_str_bytes(&self.hardware.resource_ident)
+            + opt_str_bytes(&self.hardware.comm_driver)
+            + opt_str_bytes(&self.hardware.comm_address)
+            + self.hardware.modules.capacity() * size_of::<HardwareModule>()
+            + self.hardware.networks.capacity() * size_of::<CommNetwork>();
+
+        total += self.variables.iter().map(var_bytes).sum::<usize>();
+        total += self
+            .ddts
+            .iter()
+            .map(|d| {
+                size_of::<DdtDef>()
+                    + d.name.capacity()
+                    + opt_str_bytes(&d.version)
+                    + opt_str_bytes(&d.date_time)
+                    + opt_str_bytes(&d.comment)
+                    + opt_str_bytes(&d.array_def)
+                    + d.fields.iter().map(var_bytes).sum::<usize>()
+            })
+            .sum::<usize>();
+
+        total += self
+            .dfbs
+            .iter()
+            .map(|d| {
+                size_of::<DfbDef>()
+                    + d.name.capacity()
+                    + opt_str_bytes(&d.version)
+                    + opt_str_bytes(&d.date_time)
+                    + opt_str_bytes(&d.comment)
+                    + d.inputs.iter().map(var_bytes).sum::<usize>()
+                    + d.inouts.iter().map(var_bytes).sum::<usize>()
+                    + d.outputs.iter().map(var_bytes).sum::<usize>()
+                    + d.public_vars.iter().map(var_bytes).sum::<usize>()
+                    + d.private_vars.iter().map(var_bytes).sum::<usize>()
+                    + d.external_vars.iter().map(var_bytes).sum::<usize>()
+                    + d.sections
+                        .iter()
+                        .map(|s| {
+                            size_of::<DfbSection>()
+                                + s.name.capacity()
+                                + s.language.capacity()
+                                + opt_str_bytes(&s.comment)
+                                + opt_str_bytes(&s.source)
+                                + section_body_bytes(&s.body)
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+
+        total += self
+            .tasks
+            .iter()
+            .map(|t| {
+                size_of::<TaskDef>()
+                    + t.name.capacity()
+                    + t.task_type.capacity()
+                    + opt_str_bytes(&t.comment)
+                    + t.sections.capacity() * size_of::<TaskSectionRef>()
+            })
+            .sum::<usize>();
+
+        total += self
+            .sections
+            .iter()
+            .map(|s| {
+                size_of::<SectionDef>()
+                    + s.name.capacity()
+                    + s.kind.capacity()
+                    + opt_str_bytes(&s.task)
+                    + s.language.capacity()
+                    + opt_str_bytes(&s.fm_id)
+                    + opt_str_bytes(&s.protection)
+                    + opt_str_bytes(&s.comment)
+                    + section_body_bytes(&s.body)
+            })
+            .sum::<usize>();
+
+        total += self.functional_modules.capacity() * size_of::<FmNode>();
+        total += self
+            .animation_tables
+            .iter()
+            .map(|a| {
+                size_of::<AnimTable>()
+                    + a.name.capacity()
+                    + opt_str_bytes(&a.fm_id)
+                    + opt_str_bytes(&a.comment)
+                    + a.elements.capacity() * size_of::<AnimTableElement>()
+            })
+            .sum::<usize>();
+
+        total += self
+            .screens
+            .iter()
+            .map(|s| {
+                size_of::<ScreenDef>()
+                    + s.name.capacity()
+                    + opt_str_bytes(&s.family)
+                    + opt_str_bytes(&s.fm_id)
+                    + opt_str_bytes(&s.comment)
+                    + s.objects
+                        .iter()
+                        .map(|o| {
+                            size_of::<ScreenObject>()
+                                + o.object_id.capacity()
+                                + o.kind.capacity()
+                                + o.description.capacity()
+                                + o.texts
+                                    .iter()
+                                    .map(|t| size_of::<String>() + t.capacity())
+                                    .sum::<usize>()
+                                + o.links.capacity() * size_of::<ScreenVarLink>()
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+
+        total += self
+            .settings
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity() + 64)
+            .sum::<usize>();
+
+        total
+    }
 }

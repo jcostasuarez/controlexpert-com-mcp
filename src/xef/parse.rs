@@ -352,7 +352,7 @@ pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
         animation_tables: Vec::new(),
         screens: Vec::new(),
         settings: BTreeMap::new(),
-        raw_xml: text.to_owned(),
+        cached_xref: std::sync::OnceLock::new(),
     };
 
     for child in elements(root) {
