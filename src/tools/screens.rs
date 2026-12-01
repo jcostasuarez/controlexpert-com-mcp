@@ -8,14 +8,13 @@ use crate::{
     server_params::{ScreensInspectParams, ScreensRenderParams},
     suggest::format_suggestions,
     tools::{
-        check_cancelled, load_xef_from_cache, result, run_async_with_ctx, run_blocking_with_ctx,
+        check_cancelled, load_xef_from_cache, parse_limit, run_async_with_ctx,
+        run_blocking_with_ctx,
     },
     xef::{query, render::render_screen_svg, render_png},
 };
 use rmcp::{
-    RoleServer,
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
+    RoleServer, handler::server::wrapper::Parameters, model::CallToolResult,
     service::RequestContext,
 };
 use serde_json::json;
@@ -23,7 +22,7 @@ use serde_json::json;
 #[rmcp::tool_router(router = screens_tool_router, vis = "pub(crate)")]
 impl Server {
     #[rmcp::tool(
-        description = "Inspects Control Expert operator screens (<IOScreen>) offline from any .XFM, .XEF, or .ZEF file without COM: dimensions, object counts, decoded geometry/texts, and linked varAnim/varPilot variables.",
+        description = "Inspects Control Expert operator screens (<IOScreen>) offline from any .XFM, .XEF, or .ZEF file without COM: dimensions, object counts, decoded geometry/texts, linked varAnim/varPilot variables, and pagination.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn ce_screens_inspect(
@@ -32,14 +31,17 @@ impl Server {
         Parameters(p): Parameters<ScreensInspectParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_screens_inspect", move |_| {
+                let limit = parse_limit(p.limit, 50, 200)?;
                 let (doc, _, path) = load_xef_from_cache(&cache, &p.path)?;
                 Ok(query::inspect_screens(
                     &doc,
                     &path,
                     p.screen.as_deref(),
                     p.include_objects,
+                    p.offset,
+                    limit,
                 ))
             })
             .await,
@@ -142,18 +144,7 @@ impl Server {
         )
         .await;
 
-        match outcome {
-            Ok((json_val, Some(b64))) => {
-                let mut res = CallToolResult::success(vec![
-                    ContentBlock::text(json_val.to_string()),
-                    ContentBlock::image(b64, "image/png"),
-                ]);
-                res.structured_content = Some(json_val);
-                res
-            }
-            Ok((json_val, None)) => result(Ok(json_val)),
-            Err(e) => result(Err(e)),
-        }
+        self.result_with_image(outcome)
     }
 
     #[rmcp::tool(
@@ -169,7 +160,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ScreensExport>,
     ) -> CallToolResult {
-        result(run_async_with_ctx(&ctx, "ce_screens_export", screens::export(self, p)).await)
+        self.result(run_async_with_ctx(&ctx, "ce_screens_export", screens::export(self, p)).await)
     }
 
     #[rmcp::tool(
@@ -186,8 +177,8 @@ impl Server {
         Parameters(p): Parameters<ScreensImport>,
     ) -> CallToolResult {
         if let Err(e) = self.path_policy.require_writable("ce_screens_import") {
-            return result(Err(e));
+            return self.result(Err(e));
         }
-        result(run_async_with_ctx(&ctx, "ce_screens_import", screens::import(self, p)).await)
+        self.result(run_async_with_ctx(&ctx, "ce_screens_import", screens::import(self, p)).await)
     }
 }

@@ -9,14 +9,29 @@ use std::collections::BTreeMap;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Search {
-    /// Words from the name or description; empty lists every operation.
+    /// Words from the name, interface, or description; empty lists operations matching active filters.
     #[serde(default)]
     pub query: String,
     /// Full interface ID, for example UnityProServer.IVariables.
+    #[serde(default)]
     pub interface: Option<String>,
+    /// Optional catalog category filter (e.g. `project`, `ude`, `security`, `private`).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Optional member kind filter (`method`, `get`, `put`, `putref`, or `event`).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Only return operations invocable over IDispatch (default: true, excluding COM event callbacks and vtable-only members).
+    #[serde(default = "default_true")]
+    pub invocable_only: bool,
+    /// Include policy-restricted operations (default: true; every returned item includes a `policy` object).
+    #[serde(default = "default_true")]
+    pub include_restricted: bool,
     #[serde(default)]
     pub offset: usize,
     /// Between 1 and 100; defaults to 20.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 100))]
     pub limit: Option<usize>,
 }
 
@@ -99,6 +114,8 @@ pub struct CatalogList {
     #[serde(default)]
     pub offset: usize,
     /// Between 1 and 100; defaults to 20.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 100))]
     pub limit: Option<usize>,
 }
 
@@ -138,6 +155,7 @@ pub struct XefVariablesParams {
     pub offset: usize,
     /// Maximum items returned (1..=500, default: 100).
     #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
     pub limit: Option<usize>,
 }
 
@@ -165,6 +183,13 @@ pub struct XefFilterParams {
     /// Include full internal ST/IL source for DFB sections (default: false).
     #[serde(default)]
     pub include_source: bool,
+    /// Pagination offset (default: 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum items returned (1..=500, default: 100).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -183,7 +208,9 @@ pub struct XefSectionsParams {
     pub text: Option<String>,
     #[serde(default)]
     pub offset: usize,
+    /// Maximum sections returned (1..=500, default: 100).
     #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
     pub limit: Option<usize>,
 }
 
@@ -212,6 +239,13 @@ pub struct XefStLintParams {
     /// Include clean sections with 0 errors/warnings (default: false).
     #[serde(default)]
     pub include_clean: bool,
+    /// Pagination offset for project lint reports (default: 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum project lint reports returned (1..=500, default: 100).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -232,6 +266,7 @@ pub struct XefCrossRefParams {
     pub offset: usize,
     /// Maximum reference entries (1..=500, default: 100).
     #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
     pub limit: Option<usize>,
 }
 
@@ -376,6 +411,13 @@ pub struct ScreensInspectParams {
     /// Include every decoded object with bounds, texts, raw description, and linked variables (default: false).
     #[serde(default)]
     pub include_objects: bool,
+    /// Pagination offset for screens (default: 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum screens returned (1..=200, default: 50).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

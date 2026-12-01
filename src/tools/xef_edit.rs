@@ -6,9 +6,7 @@ use crate::{
     error::{Error, ErrorCode, Result as CeResult},
     server::Server,
     server_params::{CsvMode, XefBatchParams, XefDocExportParams, XefVariablesCsvParams},
-    tools::{
-        EXCHANGE_WRITE_EXTS, check_cancelled, load_xef_from_cache, result, run_blocking_with_ctx,
-    },
+    tools::{EXCHANGE_WRITE_EXTS, check_cancelled, load_xef_from_cache, run_blocking_with_ctx},
     xef::{
         doc::{DocOptions, generate_markdown},
         edit::{BatchStep, export_variables_csv, parse_variables_csv, run_batch},
@@ -79,7 +77,7 @@ impl Server {
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
         let path_policy = self.path_policy.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
                 &ctx,
@@ -138,12 +136,12 @@ impl Server {
         Parameters(p): Parameters<XefBatchParams>,
     ) -> CallToolResult {
         if let Err(e) = self.path_policy.require_writable("ce_xef_batch") {
-            return result(Err(e));
+            return self.result(Err(e));
         }
         let cache = self.xef_cache.clone();
         let path_policy = self.path_policy.clone();
         let install_dir = self.resolved_install_dir.to_string_lossy().into_owned();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_batch", move |cancel| {
                 let src = PathBuf::from(&p.path);
                 if !is_strictly_absolute(&src) {
@@ -201,7 +199,7 @@ impl Server {
         let cache = self.xef_cache.clone();
         let path_policy = self.path_policy.clone();
         let install_dir = self.resolved_install_dir.to_string_lossy().into_owned();
-        result(
+        self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
                 &ctx,

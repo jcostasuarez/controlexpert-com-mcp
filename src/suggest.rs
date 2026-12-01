@@ -2,28 +2,62 @@
 
 use std::collections::HashSet;
 
-/// Levenshtein edit distance (in Unicode scalar values) between `a` and `b`.
-fn levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+/// Exact leading-window prefilter: if `a` and `b` have edit distance `<= max_dist`
+/// and `a.len() > max_dist`, at least one of the first `max_dist + 1` chars of `a`
+/// must match a char within `b[..b.len().min(2 * max_dist + 1)]`.
+/// Proof: matching `a[0..=max_dist]` at index `>= 2 * max_dist + 1` in `b` requires
+/// at least `(2 * max_dist + 1) - max_dist = max_dist + 1` insertions; not matching
+/// any of them requires `max_dist + 1` deletions/substitutions. Zero false negatives.
+fn passes_leading_window_prefilter(a: &[char], b: &[char], max_dist: usize) -> bool {
+    if a.len() <= max_dist || b.len() <= max_dist {
+        return true;
+    }
+    let a_prefix = &a[..=max_dist];
+    let b_window = &b[..b.len().min(2 * max_dist + 1)];
+    a_prefix.iter().any(|ch| b_window.contains(ch))
+}
+
+/// Thresholded Levenshtein edit distance reusing scratch rows.
+/// Returns `None` early as soon as no edit path can finish with distance `<= max_dist`.
+fn levenshtein_bounded(
+    a: &[char],
+    b: &[char],
+    max_dist: usize,
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> Option<usize> {
     let (m, n) = (a.len(), b.len());
+    if m.abs_diff(n) > max_dist {
+        return None;
+    }
     if m == 0 {
-        return n;
+        return (n <= max_dist).then_some(n);
     }
     if n == 0 {
-        return m;
+        return (m <= max_dist).then_some(m);
     }
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
-    for i in 1..=m {
-        curr[0] = i;
-        for j in 1..=n {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+    prev.clear();
+    prev.extend(0..=n);
+    curr.resize(n + 1, 0);
+    for (i, &ac) in a.iter().enumerate() {
+        let row = i + 1;
+        curr[0] = row;
+        let mut row_min = row;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = v;
+            if v < row_min {
+                row_min = v;
+            }
         }
-        std::mem::swap(&mut prev, &mut curr);
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(prev, curr);
     }
-    prev[n]
+    let dist = prev[n];
+    (dist <= max_dist).then_some(dist)
 }
 
 /// Returns up to `max` candidates similar to `query` (case-insensitive),
@@ -38,10 +72,14 @@ pub fn suggest_similar(
         return Vec::new();
     }
     let q = q_trim.to_lowercase();
-    let q_len = q.chars().count();
+    let q_chars: Vec<char> = q.chars().collect();
+    let q_len = q_chars.len();
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut scored: Vec<(u8, usize, usize, String, String)> = Vec::new();
+    let mut c_chars: Vec<char> = Vec::new();
+    let mut prev: Vec<usize> = Vec::new();
+    let mut curr: Vec<usize> = Vec::new();
 
     for cand in candidates {
         let orig = cand.as_ref().trim();
@@ -52,33 +90,43 @@ pub fn suggest_similar(
         if !seen.insert(cl.clone()) {
             continue;
         }
-        let c_len = cl.chars().count();
+        c_chars.clear();
+        c_chars.extend(cl.chars());
+        let c_len = c_chars.len();
         let min_len = q_len.min(c_len);
         let max_len = q_len.max(c_len);
-        let is_exact = cl == q;
-        let is_prefix = cl.starts_with(&q) || (min_len >= 2 && q.starts_with(&cl));
-        let is_substr = min_len >= 2 && (cl.contains(&q) || q.contains(&cl));
-        let dist = levenshtein(&q, &cl);
-        let max_dist = match max_len {
-            0..=2 => 1,
-            3..=5 => 2,
-            6..=12 => 3,
-            _ => 4,
-        };
-
-        let tier = if is_exact {
-            0
-        } else if is_prefix {
-            1
-        } else if is_substr {
-            2
-        } else if dist <= max_dist {
-            3
-        } else {
-            continue;
-        };
-
         let len_diff = q_len.abs_diff(c_len);
+
+        let is_exact = cl == q;
+        let is_prefix = !is_exact && (cl.starts_with(&q) || (min_len >= 2 && q.starts_with(&cl)));
+        let is_substr =
+            !is_exact && !is_prefix && min_len >= 2 && (cl.contains(&q) || q.contains(&cl));
+
+        let (tier, dist) = if is_exact {
+            (0, 0)
+        } else if is_prefix {
+            // When one string is a prefix/substring of the other, Levenshtein == len_diff.
+            (1, len_diff)
+        } else if is_substr {
+            (2, len_diff)
+        } else {
+            let max_dist = match max_len {
+                0..=2 => 1,
+                3..=5 => 2,
+                6..=12 => 3,
+                _ => 4,
+            };
+            if len_diff > max_dist || !passes_leading_window_prefilter(&q_chars, &c_chars, max_dist)
+            {
+                continue;
+            }
+            let Some(d) = levenshtein_bounded(&q_chars, &c_chars, max_dist, &mut prev, &mut curr)
+            else {
+                continue;
+            };
+            (3, d)
+        };
+
         scored.push((tier, dist, len_diff, cl, orig.to_owned()));
     }
 

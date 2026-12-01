@@ -6,9 +6,13 @@ use crate::{
     catalog::Catalog,
     config::{Config, PathPolicy, ToolProfile},
     error::{Error, Result as CeResult},
+    policy::ExecutionPolicy,
     prompts, resources,
     runtime::{Action, Runtime},
-    tools::{MAX_CONCURRENT_BLOCKING_JOBS, combined_tool_router},
+    tools::{
+        MAX_CONCURRENT_BLOCKING_JOBS, MIN_MAX_RESPONSE_BYTES, combined_tool_router,
+        format_tool_result, format_tool_result_with_image, max_response_bytes_from_env,
+    },
     versions::{Profile, ProfileMatch},
     xef::XefCache,
 };
@@ -16,15 +20,16 @@ use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     handler::server::router::tool::ToolRouter,
     model::{
-        GetPromptRequestParams, GetPromptResponse, Implementation, ListPromptsResult,
-        ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
-        ReadResourceResponse, ServerCapabilities, ServerConfig,
+        CallToolResult, GetPromptRequestParams, GetPromptResponse, Implementation,
+        ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -32,6 +37,8 @@ use std::{
 use tokio::sync::Semaphore;
 
 pub const SERVER_NAME: &str = "controlexpert-com-mcp";
+/// Single source of truth for the pinned RMCP SDK version reported in `ce_info`.
+pub const RMCP_SDK_VERSION: &str = "RMCP 3.12.0";
 pub(crate) const DISCLAIMER: &str = "Unofficial project; not affiliated with, endorsed by or supported by Schneider Electric. EcoStruxure and Control Expert are trademarks of their respective owners.";
 
 /// Tools that require a live Windows Control Expert COM/UDE session (hidden in `--profile offline`).
@@ -96,6 +103,8 @@ pub struct Server {
     pub runtime: Option<Runtime>,
     pub xef_cache: XefCache,
     pub path_policy: Arc<PathPolicy>,
+    pub execution_policy: ExecutionPolicy,
+    pub max_response_bytes: usize,
     pub protected_dirs: Vec<PathBuf>,
     pub resolved_install_dir: PathBuf,
     pub profile: ToolProfile,
@@ -175,6 +184,8 @@ impl Server {
             runtime,
             xef_cache: XefCache::new(),
             path_policy,
+            execution_policy: ExecutionPolicy::from_env(),
+            max_response_bytes: max_response_bytes_from_env(),
             protected_dirs,
             resolved_install_dir,
             profile: cfg.profile,
@@ -182,6 +193,32 @@ impl Server {
             tool_router: router,
             blocking_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCKING_JOBS)),
         })
+    }
+
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes.max(MIN_MAX_RESPONSE_BYTES);
+        self
+    }
+
+    pub fn with_execution_policy(mut self, policy: ExecutionPolicy) -> Self {
+        self.execution_policy = policy;
+        self
+    }
+
+    pub fn enabled_tool_names(&self) -> HashSet<String> {
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect()
+    }
+
+    pub fn result(&self, r: CeResult<Value>) -> CallToolResult {
+        format_tool_result(r, self.max_response_bytes)
+    }
+
+    pub fn result_with_image(&self, r: CeResult<(Value, Option<String>)>) -> CallToolResult {
+        format_tool_result_with_image(r, self.max_response_bytes)
     }
 
     pub fn tool_router() -> ToolRouter<Self> {
@@ -261,38 +298,108 @@ impl Server {
     }
 
     fn build_instructions(&self) -> String {
+        let enabled = self.enabled_tool_names();
+        let has = |name: &str| enabled.contains(name);
+
         let mut lines = vec![format!(
             "EcoStruxure Control Expert (profile {}, tool_profile={}, read_only={}) offline-first & COM/UDE MCP server. {DISCLAIMER}",
             self.catalog.profile.version,
             self.profile.as_str(),
             self.path_policy.is_read_only()
         )];
+
         if self.path_policy.is_read_only() {
             lines.push(
                 "- Running in --read-only mode: all mutating tools and disk writes are disabled."
                     .into(),
             );
-        } else {
-            lines.push(
-                "- For .XEF/.ZEF/.XSY/.XFM files, prefer the instant offline `ce_xef_*` and `ce_screens_inspect`/`ce_screens_render` tools (start with `ce_xef_overview`, validate with `ce_xef_validate`, edit atomically with `ce_xef_batch(dry_run=true)`).".into()
-            );
         }
-        if self.profile != ToolProfile::Offline {
-            lines.push(
-                "- For live .STU projects via COM: start with `ce_session_start`, use high-level `ce_project_info`/`ce_project_export_xef`/`ce_project_analyze`/`ce_project_save` (or `ce_api_search` + `ce_api_describe` + `ce_api_call`), and always call `ce_reset` when done.".into()
-            );
-            lines.push(
-                "- If a COM open takes long, query `ce_runtime_status` instead of retrying.".into(),
-            );
+
+        // Offline workflow line dynamically derived from enabled tools.
+        let mut offline_steps = Vec::new();
+        if has("ce_xef_overview") {
+            offline_steps.push("start with `ce_xef_overview`");
         }
-        let uris: Vec<String> = resources::list_resources()
+        if has("ce_xef_validate") {
+            offline_steps.push("validate with `ce_xef_validate`");
+        }
+        if !self.path_policy.is_read_only() && has("ce_xef_batch") {
+            offline_steps.push("edit atomically with `ce_xef_batch(dry_run=true)`");
+        }
+        let mut screen_tools = Vec::new();
+        if has("ce_screens_inspect") {
+            screen_tools.push("`ce_screens_inspect`");
+        }
+        if has("ce_screens_render") {
+            screen_tools.push("`ce_screens_render`");
+        }
+        if !offline_steps.is_empty() || !screen_tools.is_empty() {
+            let screen_part = if screen_tools.is_empty() {
+                String::new()
+            } else {
+                format!(" and {}", screen_tools.join("/"))
+            };
+            let steps_part = if offline_steps.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", offline_steps.join(", "))
+            };
+            lines.push(format!(
+                "- For .XEF/.ZEF/.XSY/.XFM files, prefer the instant offline `ce_xef_*`{screen_part} tools{steps_part}."
+            ));
+        }
+
+        // Live COM workflow line dynamically derived ONLY from enabled COM tools.
+        if has("ce_session_start") {
+            let project_tools: Vec<&str> = [
+                "ce_project_info",
+                "ce_project_export_xef",
+                "ce_project_analyze",
+                "ce_project_save",
+            ]
+            .into_iter()
+            .filter(|t| has(t))
+            .collect();
+
+            let api_tools: Vec<&str> = ["ce_api_search", "ce_api_describe", "ce_api_call"]
+                .into_iter()
+                .filter(|t| has(t))
+                .collect();
+
+            let mut com_parts = vec!["start with `ce_session_start`".to_owned()];
+            if !project_tools.is_empty() {
+                let formatted: Vec<String> =
+                    project_tools.iter().map(|t| format!("`{t}`")).collect();
+                com_parts.push(format!("use {}", formatted.join("/")));
+            }
+            if !api_tools.is_empty() {
+                let formatted: Vec<String> = api_tools.iter().map(|t| format!("`{t}`")).collect();
+                com_parts.push(format!("catalog/API tools: {}", formatted.join(" + ")));
+            }
+            if has("ce_reset") {
+                com_parts.push("always call `ce_reset` when done".to_owned());
+            }
+            lines.push(format!(
+                "- For live .STU projects via COM: {}.",
+                com_parts.join("; ")
+            ));
+
+            if has("ce_runtime_status") {
+                lines.push(
+                    "- If a COM open takes long, query `ce_runtime_status` instead of retrying."
+                        .into(),
+                );
+            }
+        }
+
+        let uris: Vec<String> = resources::list_resources_for_profile(self.profile)
             .resources
             .into_iter()
             .map(|r| format!("`{}`", r.uri))
             .collect();
         if !uris.is_empty() {
             lines.push(format!(
-                "- Read detailed guides via `resources/read`: {}.",
+                "- Read detailed guides via `resources/read`: {} (plus `ce://guide/codes` for error & validation codes).",
                 uris.join(", ")
             ));
         }
@@ -319,7 +426,16 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
-        std::future::ready(Ok(resources::list_resources()))
+        std::future::ready(Ok(resources::list_resources_for_profile(self.profile)))
+    }
+
+    fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListResourceTemplatesResult, McpError>> + Send + '_
+    {
+        std::future::ready(Ok(resources::list_resource_templates()))
     }
 
     fn read_resource(
@@ -335,7 +451,9 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListPromptsResult, McpError>> + Send + '_ {
-        std::future::ready(Ok(prompts::list_prompts()))
+        let enabled = self.enabled_tool_names();
+        let ro = self.path_policy.is_read_only();
+        std::future::ready(Ok(prompts::list_prompts_for_tools(&enabled, ro)))
     }
 
     fn get_prompt(
@@ -343,6 +461,8 @@ impl ServerHandler for Server {
         request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<GetPromptResponse, McpError>> + Send + '_ {
-        std::future::ready(prompts::get_prompt(&request).map(Into::into))
+        let enabled = self.enabled_tool_names();
+        let ro = self.path_policy.is_read_only();
+        std::future::ready(prompts::get_prompt_for_tools(&request, &enabled, ro).map(Into::into))
     }
 }

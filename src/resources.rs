@@ -1,13 +1,18 @@
 //! MCP resources (reference guides) to keep tool descriptions and instructions compact.
 
+use crate::{config::ToolProfile, error::ErrorCode};
 use rmcp::ErrorData as McpError;
-use rmcp::model::{ListResourcesResult, ReadResourceResult, Resource, ResourceContents};
+use rmcp::model::{
+    ListResourceTemplatesResult, ListResourcesResult, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate,
+};
 
 struct Guide {
     uri: &'static str,
     name: &'static str,
     title: &'static str,
     description: &'static str,
+    requires_com: bool,
     content: &'static str,
 }
 
@@ -17,6 +22,7 @@ const GUIDES: &[Guide] = &[
         name: "offline-xef",
         title: "Offline .XEF / .ZEF / .XSY / .XFM tools guide",
         description: "Fast pure-Rust offline inspection, ST linting, cross-references, static validation, diff, docs, CSV, and atomic batch editing without launching Control Expert.",
+        requires_com: false,
         content: r#"# Offline Control Expert Tools (.XEF / .ZEF / .XSY / .XFM)
 
 All `ce_xef_*` and `ce_screens_inspect` / `ce_screens_render` tools run in pure Rust in milliseconds — **without starting Control Expert or using COM**, backed by an mtime/size-keyed in-memory cache (`XefCache`).
@@ -50,6 +56,7 @@ They support `.XEF` (full project XML), `.ZEF` (ZIP archive with `.xef` + DTM fi
         name: "com-automation",
         title: "COM / UDE automation guide (Control Expert)",
         description: "Multi-version profile selection, headless COM sessions, high-level ce_project_* wrappers, catalog discovery, handles, VARIANT/enum encoding, and lifecycle cleanup.",
+        requires_com: true,
         content: r#"# Control Expert COM / UDE Automation Guide
 
 ## Multi-Version Profile Architecture
@@ -84,7 +91,8 @@ They support `.XEF` (full project XML), `.ZEF` (ZIP archive with `.xef` + DTM fi
         uri: "ce://guide/screens-and-policy",
         name: "screens-and-policy",
         title: "Operator screens and execution policy guide",
-        description: "Offline SVG rendering and inspection of <IOScreen>, safe roundtrip XFM replacement, and CE_MCP_ALLOW_* policy controls.",
+        description: "Offline SVG rendering and inspection of <IOScreen>, safe roundtrip XFM replacement, CE_MCP_ALLOW_* policy controls, and diagnostic/error code reference.",
+        requires_com: false,
         content: r#"# Operator Screens & Execution Policy
 
 ## Operator Screens (`<IOScreen>`)
@@ -104,16 +112,65 @@ Policy is locked at MCP startup and cannot be changed by tools:
 - `CE_MCP_ALLOW_BUILD=1`: unlocks `Build` / `BuildAll` (`Analyze` is always allowed).
 - `CE_MCP_ALLOW_PLC_CONNECTION=1`: unlocks non-simulator PLC connections (simulator connections are always allowed).
 - `CE_MCP_ALLOW_PLC_WRITE=1`: unlocks PLC transfers/run/stop commands to non-simulator targets (simulator writes are allowed after live verification).
-- `CE_MCP_ALLOW_SECURITY_ADMIN=1`: unlocks `UnitySecurityServer` / `CsConfigMgr`.
+- `CE_MCP_ALLOW_SECURITY_ADMIN=1`: unlocks `UnitySecurityServer` / `CsConfigMgr` and password-checking APIs.
 - `CE_MCP_ALLOW_PRIVATE_APIS=1`: unlocks `private` / `internal` / `tests` categories.
 - Process termination (`KillProcess`, `ExitPServer`) and editable UI viewers (`HMI R/W`) are **always blocked**.
+
+## Error & Diagnostic Codes
+Read `ce://guide/codes` (alias: `ce://guide/policy-and-errors`) via `resources/read` for the complete MCP error-code table and Control Expert static validation / ST-lint diagnostic code catalog (`CE1001`–`CE4001`).
 "#,
     },
 ];
 
+/// Dynamic reference guide for all MCP error codes and Control Expert validation/ST-lint codes.
+pub fn render_codes_and_policy_guide() -> String {
+    let mut md = String::from(
+        "# Control Expert MCP Error, Validation & ST-Lint Code Reference\n\n\
+         ## Static Validation & ST-Lint Codes (`CE1001`–`CE4001`)\n\n\
+         | Code | Area | Severity | Meaning |\n\
+         | --- | --- | --- | --- |\n\
+         | `CE1001` | Identifiers | Error | Invalid IEC 61131-3 identifier on a DDT or DFB name |\n\
+         | `CE1002` | Identifiers | Error | Invalid IEC 61131-3 identifier on a variable name |\n\
+         | `CE1010` | Identifiers | Error | Case-insensitive duplicate name (DDT, DFB, variable, or section) |\n\
+         | `CE1020` | Types | Error | Unknown or undefined data type referenced by a variable or DDT/DFB field |\n\
+         | `CE1030` | Memory | Error | Exact duplicate topological address (`%I`, `%Q`, `%M`, `%MW`, `%MD`, `%MF`) |\n\
+         | `CE1031` | Memory | Warning | Malformed or unrecognized topological address syntax |\n\
+         | `CE1032` | Memory | Error | Overlapping 32-bit/16-bit `%MW`/`%MD`/`%MF` memory word allocation |\n\
+         | `CE2001` | ST Lint | Error | Unterminated ST comment (`(* ... *)`) |\n\
+         | `CE2002` | ST Lint | Error | Unterminated ST string literal |\n\
+         | `CE2003` | ST Lint | Error | Unbalanced or mismatched ST control block (`IF`/`FOR`/`WHILE`/`CASE`/`REPEAT`/`END_*`) |\n\
+         | `CE2004` | ST Lint | Error | Write assignment (`:=` or `=>`) to a constant (`IsConstant=-1`) variable |\n\
+         | `CE2005` | ST / Program | Warning/Error | Undeclared or broken variable reference in program logic |\n\
+         | `CE2010` | Tasks | Error | Task schedule references a section that does not exist in `<program>` |\n\
+         | `CE2011` | Tasks | Warning | Program section is not scheduled in any task (`MAST`, `FAST`, `AUX*`, `SAFE`) |\n\
+         | `CE3001` | Animation Tables | Warning | Broken variable reference inside an animation table |\n\
+         | `CE3010` | Operator Screens | Warning | Broken `varAnim`/`varPilot` variable reference inside an `<IOScreen>` |\n\
+         | `CE3020` | Functional Modules | Warning | Missing or broken `FMId` reference |\n\
+         | `CE4001` | Audit | Info/Warning | Unused variable detected (when `include_unused: true`) |\n\n\
+         ## MCP Error Codes (`error.code`)\n\n\
+         | Code | Actionable Recovery Hint |\n\
+         | --- | --- |\n",
+    );
+    for &code in ErrorCode::ALL {
+        md.push_str(&format!("| `{}` | {} |\n", code.as_str(), code.hint()));
+    }
+    md.push_str(
+        "\n## Runtime Environment Knobs\n\
+         - `CE_MCP_ALLOW_BUILD=1`, `CE_MCP_ALLOW_PLC_CONNECTION=1`, `CE_MCP_ALLOW_PLC_WRITE=1`, `CE_MCP_ALLOW_SECURITY_ADMIN=1`, `CE_MCP_ALLOW_PRIVATE_APIS=1`\n\
+         - `CE_MCP_PROTECT`, `CE_MCP_ALLOW_ROOTS`, `CE_MCP_READ_ONLY=1`\n\
+         - `CE_MCP_MAX_RESPONSE_BYTES`: overrides the default 60 KiB global response byte budget.\n",
+    );
+    md
+}
+
 pub fn list_resources() -> ListResourcesResult {
+    list_resources_for_profile(ToolProfile::Full)
+}
+
+pub fn list_resources_for_profile(profile: ToolProfile) -> ListResourcesResult {
     let resources = GUIDES
         .iter()
+        .filter(|g| !(profile == ToolProfile::Offline && g.requires_com))
         .map(|g| {
             Resource::new(g.uri, g.name)
                 .with_title(g.title)
@@ -125,7 +182,23 @@ pub fn list_resources() -> ListResourcesResult {
     ListResourcesResult::with_all_items(resources)
 }
 
+pub fn list_resource_templates() -> ListResourceTemplatesResult {
+    let templates = vec![
+        ResourceTemplate::new("ce://guide/codes", "codes")
+            .with_title("Error, validation & ST-lint code reference")
+            .with_description("Complete table of MCP error codes and Control Expert validation/ST-lint diagnostic codes (CE1001..CE4001). Alias: ce://guide/policy-and-errors.")
+            .with_mime_type("text/markdown"),
+    ];
+    ListResourceTemplatesResult::with_all_items(templates)
+}
+
 pub fn read_resource(uri: &str) -> Result<ReadResourceResult, McpError> {
+    if uri == "ce://guide/codes" || uri == "ce://guide/policy-and-errors" {
+        return Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(render_codes_and_policy_guide(), uri)
+                .with_mime_type("text/markdown"),
+        ]));
+    }
     let Some(g) = GUIDES.iter().find(|g| g.uri == uri) else {
         return Err(McpError::resource_not_found(
             format!("resource not found: {uri}"),
@@ -147,6 +220,19 @@ mod tests {
         assert_eq!(listed.resources.len(), 3);
         for r in &listed.resources {
             let res = read_resource(&r.uri).expect("guide readable");
+            assert_eq!(res.contents.len(), 1);
+        }
+        let offline = list_resources_for_profile(ToolProfile::Offline);
+        assert_eq!(offline.resources.len(), 2);
+        assert!(
+            !offline
+                .resources
+                .iter()
+                .any(|r| r.uri.contains("com-automation"))
+        );
+
+        for alias in ["ce://guide/codes", "ce://guide/policy-and-errors"] {
+            let res = read_resource(alias).expect("codes guide readable");
             assert_eq!(res.contents.len(), 1);
         }
         assert!(read_resource("ce://guide/nonexistent").is_err());

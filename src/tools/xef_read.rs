@@ -10,7 +10,7 @@ use crate::{
         XefSectionReadParams, XefSectionsParams, XefStLintParams, XefValidateParams,
         XefVariableLookupParams, XefVariablesParams, XefXsdValidateParams,
     },
-    tools::{load_xef_from_cache, parse_limit, result, run_blocking_with_ctx},
+    tools::{load_xef_from_cache, parse_limit, run_blocking_with_ctx},
     xef::{
         self,
         diff::diff_projects,
@@ -39,7 +39,7 @@ impl Server {
         Parameters(p): Parameters<XefPathParam>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_overview", move |_| {
                 let (doc, cached, path) = load_xef_from_cache(&cache, &p.path)?;
                 let mut out = xef::overview(&doc);
@@ -61,7 +61,7 @@ impl Server {
         Parameters(p): Parameters<XefPathParam>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_hardware", move |_| {
                 let (doc, cached, path) = load_xef_from_cache(&cache, &p.path)?;
                 Ok(json!({
@@ -84,7 +84,7 @@ impl Server {
         Parameters(p): Parameters<XefVariablesParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_variables", move |_| {
                 let limit = parse_limit(p.limit, 100, 500)?;
                 let (doc, cached, _) = load_xef_from_cache(&cache, &p.path)?;
@@ -104,7 +104,7 @@ impl Server {
         Parameters(p): Parameters<XefVariableLookupParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
                 &ctx,
@@ -119,7 +119,7 @@ impl Server {
     }
 
     #[rmcp::tool(
-        description = "Lists Derived Data Types (DDTs / structures / arrays) from a .XEF, .ZEF, .XSY, or .XDD file offline.",
+        description = "Lists Derived Data Types (DDTs / structures / arrays) from a .XEF, .ZEF, .XSY, or .XDD file offline with pagination.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn ce_xef_ddts(
@@ -128,17 +128,18 @@ impl Server {
         Parameters(p): Parameters<XefFilterParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_ddts", move |_| {
+                let limit = parse_limit(p.limit, 100, 500)?;
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
-                Ok(query::query_ddts(&doc, p.text.as_deref()))
+                Ok(query::query_ddts(&doc, p.text.as_deref(), p.offset, limit))
             })
             .await,
         )
     }
 
     #[rmcp::tool(
-        description = "Lists Derived Function Blocks (DFBs: pins, local vars, and internal sections) from a .XEF, .ZEF, or .XDB file offline. Pass include_source=true to include full internal ST/IL code.",
+        description = "Lists Derived Function Blocks (DFBs: pins, local vars, and internal sections) from a .XEF, .ZEF, or .XDB file offline with pagination. Pass include_source=true to include full internal ST/IL code.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn ce_xef_dfbs(
@@ -147,10 +148,17 @@ impl Server {
         Parameters(p): Parameters<XefFilterParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_dfbs", move |_| {
+                let limit = parse_limit(p.limit, 100, 500)?;
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
-                Ok(query::query_dfbs(&doc, p.text.as_deref(), p.include_source))
+                Ok(query::query_dfbs(
+                    &doc,
+                    p.text.as_deref(),
+                    p.include_source,
+                    p.offset,
+                    limit,
+                ))
             })
             .await,
         )
@@ -166,7 +174,7 @@ impl Server {
         Parameters(p): Parameters<XefSectionsParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_sections", move |_| {
                 let limit = parse_limit(p.limit, 100, 500)?;
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
@@ -186,7 +194,7 @@ impl Server {
         Parameters(p): Parameters<XefSectionReadParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_section_read", move |_| {
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
                 query::read_section(&doc, &p.name)
@@ -196,7 +204,7 @@ impl Server {
     }
 
     #[rmcp::tool(
-        description = "IEC 61131-3 Structured Text (ST) static linter: checks block balance (IF/FOR/WHILE/CASE/REPEAT), comments/strings, constant assignments, and undeclared variables on a .XEF/.ZEF file, a specific section, or a standalone ST snippet.",
+        description = "IEC 61131-3 Structured Text (ST) static linter: checks block balance (IF/FOR/WHILE/CASE/REPEAT), comments/strings, constant assignments, and undeclared variables on a .XEF/.ZEF file (paginated), a specific section, or a standalone ST snippet.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn ce_xef_st_lint(
@@ -205,8 +213,9 @@ impl Server {
         Parameters(p): Parameters<XefStLintParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_st_lint", move |_| {
+                let limit = parse_limit(p.limit, 100, 500)?;
                 let doc = match &p.path {
                     Some(raw) => Some(load_xef_from_cache(&cache, raw)?.0),
                     None => None,
@@ -216,6 +225,8 @@ impl Server {
                     p.section.as_deref(),
                     p.code.as_deref(),
                     p.include_clean,
+                    p.offset,
+                    limit,
                 )
             })
             .await,
@@ -232,7 +243,7 @@ impl Server {
         Parameters(p): Parameters<XefCrossRefParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
                 &ctx,
@@ -257,7 +268,7 @@ impl Server {
         Parameters(p): Parameters<XefPathParam>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_unused_audit", move |_| {
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
                 Ok(json!(unused_audit(&doc)))
@@ -276,7 +287,7 @@ impl Server {
         Parameters(p): Parameters<XefRenamePreviewParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
                 &ctx,
@@ -300,7 +311,7 @@ impl Server {
         Parameters(p): Parameters<XefValidateParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_validate", move |_| {
                 let (doc, cached, path) = load_xef_from_cache(&cache, &p.path)?;
                 let report = validate_project(
@@ -330,7 +341,7 @@ impl Server {
         Parameters(p): Parameters<XefDiffParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_validate_diff", move |_| {
                 let (doc_a, _, _) = load_xef_from_cache(&cache, &p.path_a)?;
                 let (doc_b, _, _) = load_xef_from_cache(&cache, &p.path_b)?;
@@ -357,7 +368,7 @@ impl Server {
         Parameters(p): Parameters<XefXsdValidateParams>,
     ) -> CallToolResult {
         let default_schema_dir = self.resolved_install_dir.join("SrcXmlSchema");
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_xsd_validate", move |_| {
                 let path = PathBuf::from(&p.path);
                 if !is_strictly_absolute(&path) {
@@ -394,7 +405,7 @@ impl Server {
         Parameters(p): Parameters<XefDiffParams>,
     ) -> CallToolResult {
         let cache = self.xef_cache.clone();
-        result(
+        self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_diff", move |_| {
                 let (doc_a, _, _) = load_xef_from_cache(&cache, &p.path_a)?;
                 let (doc_b, _, _) = load_xef_from_cache(&cache, &p.path_b)?;

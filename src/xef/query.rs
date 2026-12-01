@@ -5,7 +5,8 @@ use crate::{
     error::{Error, ErrorCode, Result},
     server_params::{XefCrossRefParams, XefSectionsParams, XefVariablesParams},
     suggest::{format_suggestions, suggest_similar},
-    xef::{ProjectDoc, st_lint::lint_st, xref::build_cross_references},
+    tools::PageMeta,
+    xef::{ProjectDoc, st_lint::lint_st},
 };
 use serde_json::{Value, json};
 use std::{
@@ -68,16 +69,12 @@ pub fn query_variables(
 
     let total = filtered.len();
     let items: Vec<_> = filtered.into_iter().skip(p.offset).take(limit).collect();
-    let returned = items.len();
-    json!({
-        "total": total,
-        "offset": p.offset,
-        "limit": limit,
-        "returned": returned,
-        "truncated": p.offset + returned < total,
-        "cache_hit": cached,
-        "variables": items
-    })
+    let page = PageMeta::new(total, p.offset, limit, items.len());
+    let mut out = serde_json::Map::new();
+    page.insert_into(&mut out);
+    out.insert("cache_hit".into(), json!(cached));
+    out.insert("variables".into(), json!(items));
+    Value::Object(out)
 }
 
 pub fn lookup_variable(doc: &ProjectDoc, name: &str, include_references: bool) -> Value {
@@ -95,10 +92,11 @@ pub fn lookup_variable(doc: &ProjectDoc, name: &str, include_references: bool) -
         });
     };
     let refs = if include_references {
-        let xref = build_cross_references(doc);
+        let xref = doc.cross_references();
         xref.references
-            .into_iter()
+            .iter()
             .find(|r| r.variable.eq_ignore_ascii_case(&var.name))
+            .cloned()
     } else {
         None
     };
@@ -109,9 +107,9 @@ pub fn lookup_variable(doc: &ProjectDoc, name: &str, include_references: bool) -
     })
 }
 
-pub fn query_ddts(doc: &ProjectDoc, text: Option<&str>) -> Value {
+pub fn query_ddts(doc: &ProjectDoc, text: Option<&str>, offset: usize, limit: usize) -> Value {
     let q = text.map(str::to_lowercase);
-    let ddts: Vec<_> = doc
+    let filtered: Vec<_> = doc
         .ddts
         .iter()
         .filter(|d| {
@@ -123,12 +121,25 @@ pub fn query_ddts(doc: &ProjectDoc, text: Option<&str>) -> Value {
             })
         })
         .collect();
-    json!({ "count": ddts.len(), "ddts": ddts })
+    let total = filtered.len();
+    let items: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
+    let page = PageMeta::new(total, offset, limit, items.len());
+    let mut out = serde_json::Map::new();
+    out.insert("count".into(), json!(total));
+    page.insert_into(&mut out);
+    out.insert("ddts".into(), json!(items));
+    Value::Object(out)
 }
 
-pub fn query_dfbs(doc: &ProjectDoc, text: Option<&str>, include_source: bool) -> Value {
+pub fn query_dfbs(
+    doc: &ProjectDoc,
+    text: Option<&str>,
+    include_source: bool,
+    offset: usize,
+    limit: usize,
+) -> Value {
     let q = text.map(str::to_lowercase);
-    let dfbs: Vec<Value> = doc
+    let filtered: Vec<_> = doc
         .dfbs
         .iter()
         .filter(|d| {
@@ -139,6 +150,12 @@ pub fn query_dfbs(doc: &ProjectDoc, text: Option<&str>, include_source: bool) ->
                         .is_some_and(|c| c.to_lowercase().contains(q))
             })
         })
+        .collect();
+    let total = filtered.len();
+    let items: Vec<Value> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
         .map(|d| {
             let sections: Vec<Value> = d
                 .sections
@@ -172,7 +189,12 @@ pub fn query_dfbs(doc: &ProjectDoc, text: Option<&str>, include_source: bool) ->
             })
         })
         .collect();
-    json!({ "count": dfbs.len(), "dfbs": dfbs })
+    let page = PageMeta::new(total, offset, limit, items.len());
+    let mut out = serde_json::Map::new();
+    out.insert("count".into(), json!(total));
+    page.insert_into(&mut out);
+    out.insert("dfbs".into(), json!(items));
+    Value::Object(out)
 }
 
 pub fn query_sections(doc: &ProjectDoc, p: &XefSectionsParams, limit: usize) -> Value {
@@ -180,7 +202,7 @@ pub fn query_sections(doc: &ProjectDoc, p: &XefSectionsParams, limit: usize) -> 
     let lang_q = p.language.as_deref().map(str::to_lowercase);
     let text_q = p.text.as_deref().map(str::to_lowercase);
 
-    let filtered: Vec<Value> = doc
+    let filtered: Vec<_> = doc
         .sections
         .iter()
         .filter(|s| {
@@ -205,6 +227,13 @@ pub fn query_sections(doc: &ProjectDoc, p: &XefSectionsParams, limit: usize) -> 
             }
             true
         })
+        .collect();
+
+    let total = filtered.len();
+    let items: Vec<Value> = filtered
+        .into_iter()
+        .skip(p.offset)
+        .take(limit)
         .map(|s| {
             json!({
                 "name": s.name,
@@ -225,19 +254,15 @@ pub fn query_sections(doc: &ProjectDoc, p: &XefSectionsParams, limit: usize) -> 
             })
         })
         .collect();
-
-    let total = filtered.len();
-    let items: Vec<_> = filtered.into_iter().skip(p.offset).take(limit).collect();
-    let returned = items.len();
-    json!({
-        "tasks": doc.tasks,
-        "total": total,
-        "offset": p.offset,
-        "limit": limit,
-        "returned": returned,
-        "truncated": p.offset + returned < total,
-        "sections": items
-    })
+    let page = PageMeta::new(total, p.offset, limit, items.len());
+    let mut out = serde_json::Map::new();
+    // Avoid repeating the full tasks array on subsequent pagination pages.
+    if p.offset == 0 {
+        out.insert("tasks".into(), json!(doc.tasks));
+    }
+    page.insert_into(&mut out);
+    out.insert("sections".into(), json!(items));
+    Value::Object(out)
 }
 
 pub fn read_section(doc: &ProjectDoc, name: &str) -> Result<Value> {
@@ -261,6 +286,8 @@ pub fn lint_project_st(
     section: Option<&str>,
     code: Option<&str>,
     include_clean: bool,
+    offset: usize,
+    limit: usize,
 ) -> Result<Value> {
     let (scope_opt, consts_opt) = if let Some(d) = doc {
         if d.variables.is_empty() {
@@ -386,57 +413,59 @@ pub fn lint_project_st(
         }
     }
 
-    Ok(json!({
-        "sections_checked": checked,
-        "errors": total_errors,
-        "warnings": total_warnings,
-        "reports": reports
-    }))
+    let total = reports.len();
+    let page_reports: Vec<_> = reports.into_iter().skip(offset).take(limit).collect();
+    let page = PageMeta::new(total, offset, limit, page_reports.len());
+    let mut out = serde_json::Map::new();
+    out.insert("sections_checked".into(), json!(checked));
+    out.insert("errors".into(), json!(total_errors));
+    out.insert("warnings".into(), json!(total_warnings));
+    page.insert_into(&mut out);
+    out.insert("reports".into(), json!(page_reports));
+    Ok(Value::Object(out))
 }
 
 pub fn query_cross_references(doc: &ProjectDoc, p: &XefCrossRefParams, limit: usize) -> Value {
-    let report = build_cross_references(doc);
+    let report = doc.cross_references();
 
     if p.only_unused {
         let total = report.unused.len();
         let slice: Vec<_> = report
             .unused
-            .into_iter()
+            .iter()
             .skip(p.offset)
             .take(limit)
+            .cloned()
             .collect();
-        let returned = slice.len();
-        return json!({
-            "total_variables": report.total_variables,
-            "unused_count": total,
-            "offset": p.offset,
-            "returned": returned,
-            "truncated": p.offset + returned < total,
-            "unused": slice
-        });
+        let page = PageMeta::new(total, p.offset, limit, slice.len());
+        let mut out = serde_json::Map::new();
+        out.insert("total_variables".into(), json!(report.total_variables));
+        out.insert("unused_count".into(), json!(total));
+        page.insert_into(&mut out);
+        out.insert("unused".into(), json!(slice));
+        return Value::Object(out);
     }
     if p.only_broken {
         let total = report.broken.len();
         let slice: Vec<_> = report
             .broken
-            .into_iter()
+            .iter()
             .skip(p.offset)
             .take(limit)
+            .cloned()
             .collect();
-        let returned = slice.len();
-        return json!({
-            "broken_count": total,
-            "offset": p.offset,
-            "returned": returned,
-            "truncated": p.offset + returned < total,
-            "broken": slice
-        });
+        let page = PageMeta::new(total, p.offset, limit, slice.len());
+        let mut out = serde_json::Map::new();
+        out.insert("broken_count".into(), json!(total));
+        page.insert_into(&mut out);
+        out.insert("broken".into(), json!(slice));
+        return Value::Object(out);
     }
 
     let var_q = p.variable.as_deref().map(str::to_lowercase);
     let filtered: Vec<_> = report
         .references
-        .into_iter()
+        .iter()
         .filter(|r| {
             var_q
                 .as_ref()
@@ -445,19 +474,25 @@ pub fn query_cross_references(doc: &ProjectDoc, p: &XefCrossRefParams, limit: us
         .collect();
     let total = filtered.len();
     let items: Vec<_> = filtered.into_iter().skip(p.offset).take(limit).collect();
-    let returned = items.len();
-    json!({
-        "total_variables": report.total_variables,
-        "referenced_variables": report.referenced_variables,
-        "unused_count": report.unused_count,
-        "broken_count": report.broken_count,
-        "total": total,
-        "offset": p.offset,
-        "returned": returned,
-        "truncated": p.offset + returned < total,
-        "references": items,
-        "broken": report.broken
-    })
+    let page = PageMeta::new(total, p.offset, limit, items.len());
+    let mut out = serde_json::Map::new();
+    out.insert("total_variables".into(), json!(report.total_variables));
+    out.insert(
+        "referenced_variables".into(),
+        json!(report.referenced_variables),
+    );
+    out.insert("unused_count".into(), json!(report.unused_count));
+    out.insert("broken_count".into(), json!(report.broken_count));
+    page.insert_into(&mut out);
+    out.insert("references".into(), json!(items));
+    if p.offset == 0 {
+        let broken_slice: Vec<_> = report.broken.iter().take(limit).collect();
+        out.insert("broken".into(), json!(broken_slice));
+        if report.broken.len() > limit {
+            out.insert("broken_truncated".into(), json!(true));
+        }
+    }
+    Value::Object(out)
 }
 
 pub fn inspect_screens(
@@ -465,9 +500,11 @@ pub fn inspect_screens(
     path: &Path,
     screen_filter: Option<&str>,
     include_objects: bool,
+    offset: usize,
+    limit: usize,
 ) -> Value {
     let filter = screen_filter.map(str::to_lowercase);
-    let screens: Vec<Value> = doc
+    let filtered: Vec<_> = doc
         .screens
         .iter()
         .filter(|s| {
@@ -475,6 +512,12 @@ pub fn inspect_screens(
                 .as_ref()
                 .is_none_or(|q| s.name.to_lowercase().contains(q))
         })
+        .collect();
+    let total = filtered.len();
+    let screens: Vec<Value> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
         .map(|s| {
             let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
             let mut vars: BTreeMap<(&str, &str), usize> = BTreeMap::new();
@@ -502,9 +545,11 @@ pub fn inspect_screens(
             v
         })
         .collect();
-    json!({
-        "path": path.to_string_lossy(),
-        "count": screens.len(),
-        "screens": screens
-    })
+    let page = PageMeta::new(total, offset, limit, screens.len());
+    let mut out = serde_json::Map::new();
+    out.insert("path".into(), json!(path.to_string_lossy()));
+    out.insert("count".into(), json!(total));
+    page.insert_into(&mut out);
+    out.insert("screens".into(), json!(screens));
+    Value::Object(out)
 }

@@ -9,7 +9,7 @@ use crate::{
     runtime::Action,
     server::Server,
     server_params::{Call, Create, Handle, Query, Session},
-    tools::{result, run_async_with_ctx},
+    tools::run_async_with_ctx,
 };
 use rmcp::{
     RoleServer, handler::server::wrapper::Parameters, model::CallToolResult,
@@ -27,7 +27,7 @@ impl Server {
         &self,
         Parameters(p): Parameters<ProjectInfoParams>,
     ) -> CallToolResult {
-        result(project_ops::project_info(self, p).await)
+        self.result(project_ops::project_info(self, p).await)
     }
 
     #[rmcp::tool(
@@ -43,7 +43,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ProjectExportXefParams>,
     ) -> CallToolResult {
-        result(
+        self.result(
             run_async_with_ctx(
                 &ctx,
                 "ce_project_export_xef",
@@ -62,7 +62,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ProjectAnalyzeParams>,
     ) -> CallToolResult {
-        result(
+        self.result(
             run_async_with_ctx(
                 &ctx,
                 "ce_project_analyze",
@@ -82,9 +82,9 @@ impl Server {
         Parameters(p): Parameters<ProjectSaveParams>,
     ) -> CallToolResult {
         if let Err(e) = self.path_policy.require_writable("ce_project_save") {
-            return result(Err(e));
+            return self.result(Err(e));
         }
-        result(
+        self.result(
             run_async_with_ctx(&ctx, "ce_project_save", project_ops::project_save(self, p)).await,
         )
     }
@@ -94,7 +94,7 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     async fn ce_probe(&self) -> CallToolResult {
-        result(match self.require_runtime() {
+        self.result(match self.require_runtime() {
             Ok(rt) => rt.execute(Action::Probe).await,
             Err(e) => Err(e),
         })
@@ -105,7 +105,7 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     fn ce_runtime_status(&self) -> CallToolResult {
-        result(self.require_runtime().map(|rt| rt.status()))
+        self.result(self.require_runtime().map(|rt| rt.status()))
     }
 
     #[rmcp::tool(
@@ -135,7 +135,7 @@ impl Server {
             .await
         })
         .await;
-        result(r)
+        self.result(r)
     }
 
     #[rmcp::tool(
@@ -143,7 +143,7 @@ impl Server {
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn ce_viewer_open(&self, Parameters(p): Parameters<Handle>) -> CallToolResult {
-        result(match self.require_runtime() {
+        self.result(match self.require_runtime() {
             Ok(rt) => rt.execute(Action::ViewerOpen { handle: p.handle }).await,
             Err(e) => Err(e),
         })
@@ -155,9 +155,9 @@ impl Server {
     )]
     async fn ce_object_create(&self, Parameters(p): Parameters<Create>) -> CallToolResult {
         if let Err(e) = self.path_policy.require_writable("ce_object_create") {
-            return result(Err(e));
+            return self.result(Err(e));
         }
-        result(match self.require_runtime() {
+        self.result(match self.require_runtime() {
             Ok(rt) => {
                 rt.execute(Action::Create {
                     class_id: p.class_id,
@@ -177,7 +177,7 @@ impl Server {
         )
     )]
     async fn ce_api_call(&self, Parameters(p): Parameters<Call>) -> CallToolResult {
-        result(self.invoke_api_call(p.handle, &p.api_id, p.arguments).await)
+        self.result(self.invoke_api_call(p.handle, &p.api_id, p.arguments).await)
     }
 
     #[rmcp::tool(
@@ -189,7 +189,7 @@ impl Server {
         )
     )]
     async fn ce_object_query(&self, Parameters(p): Parameters<Query>) -> CallToolResult {
-        result(match self.require_runtime() {
+        self.result(match self.require_runtime() {
             Ok(rt) => {
                 rt.execute(Action::Query {
                     handle: p.handle,
@@ -206,7 +206,7 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     async fn ce_objects(&self) -> CallToolResult {
-        result(match self.require_runtime() {
+        self.result(match self.require_runtime() {
             Ok(rt) => rt.execute(Action::Objects).await,
             Err(e) => Err(e),
         })
@@ -221,7 +221,7 @@ impl Server {
         )
     )]
     async fn ce_object_release(&self, Parameters(p): Parameters<Handle>) -> CallToolResult {
-        result(match self.require_runtime() {
+        self.result(match self.require_runtime() {
             Ok(rt) => rt.execute(Action::Release { handle: p.handle }).await,
             Err(e) => Err(e),
         })
@@ -236,7 +236,7 @@ impl Server {
         )
     )]
     async fn ce_reset(&self) -> CallToolResult {
-        result(match self.require_runtime() {
+        self.result(match self.require_runtime() {
             Ok(rt) => rt.execute(Action::Reset).await,
             Err(e) => Err(e),
         })
