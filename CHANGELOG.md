@@ -2,6 +2,34 @@
 
 All notable changes to `controlexpert-com-mcp` are documented in this file.
 
+## [1.1.0] - 2026-12-01
+
+Comprehensive security, resilience, data-integrity, performance, LLM-ergonomics, and multi-version hardening release (197 passing tests, 0 Clippy warnings, smaller release binary with 15 fewer transitive crates).
+
+### Security & Write Safety
+- **Unified `PathPolicy` (`src/config.rs`, `src/tools/*`, `src/project_ops.rs`)**: centralized path normalization (including `\\?\UNC\`, `\\?\C:\`, lexical `..`, ancestor canonicalization, Windows Unicode case-insensitive matching, symlink/reparse-point rejection, extension allowlists, and `overwrite: false` default) enforced across every writer — including `ce_xef_batch`, `ce_xef_doc_export`, `ce_xef_variables_csv`, `ce_screens_render`, `ce_screens_export`/`import`, `ce_project_export_xef`, in-place `ce_project_save` (via `ProjectFileName`), and path-taking parameters in `ce_api_call`.
+- **Read-only mode & allow-roots**: added `--read-only` / `CE_MCP_READ_ONLY=1` (hides and blocks all mutating tools and file exports), `--allow-root <dir>` / `CE_MCP_ALLOW_ROOTS`, `CE_MCP_PROTECT` env var support, `=`-form CLI parsing, and automatic protection of the dynamically discovered Control Expert install dir and `%CommonProgramFiles%\Schneider Electric`.
+- **Interface-agnostic COM execution policy (`src/policy.rs`, `tests/policy_coverage.rs`)**: dangerous operational verbs (`Build*`, `*PCtoPLC*`, `Download*`, `Restore*PLC*`, `Target*Command*`, `SwitchTo*Mode`, `Connect*`, `UpdateDtmPlcLink`, `*Password*` including `CheckSafetyProjectPassword`, `Kill*`/`Terminate*`/`Shutdown*`) now fail closed across any future interface version (`IProject3`, `IApplication2`, etc.), enforced by a golden catalog coverage test.
+
+### Offline XEF/ZEF Integrity, ST Linter & Analysis Accuracy
+- **Canonical XSD insertion & `<instanceElementDesc>` preservation (`src/xef/edit.rs`, `src/xef/parse.rs`)**: `insert_root_child` inserts new top-level elements according to `FefExchangeFile.xsd` `<xs:sequence>` order using `roxmltree` ranges; variable `Set`/`Rename`/`Clone` patch in-place preserving `<instanceElementDesc>` and unknown attributes/children; self-closing `<taskDesc/>` expands cleanly; Windows atomic replace uses `sync_all()` + `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+- **Encoding round-trip & `.ZEF` binary safety**: added a real 32-entry Windows-1252 (`0x80..=0x9F`) table, XML prolog `encoding="UTF-8"` normalization on write, 256 MiB decompressed XML cap + zip-slip validation, and `ZipWriter::raw_copy_file` with strict error propagation so extra DTM/FDT entries are never silently dropped.
+- **Accurate rename & CSV parsing**: `rewrite_variable_references` skips `<FBSource>` locals, rewrites `FFBBlock/@instanceName` and FBD links, preserves comments/CDATA and call formal parameters; `parse_variables_csv` supports RFC 4180 multi-line quoted cells, file-level delimiter detection, and partial-column metadata preservation.
+- **IEC 61131-3 ST linter, validator & xref accuracy (`src/xef/st_lint.rs`, `validate.rs`, `xref.rs`)**: split `IEC_KEYWORDS` so real variable/pin names (`IN`, `Q`, `PT`, `PV`, `CV`, `S`, `R`, `ON`, etc.) are valid and tracked; fixed `Arr[i].Field := 1`, `%MW100:=5;`, typed literals (`REAL#1.5+Offset`, `INT#16#FF`), `=>` output bindings, `Motor.Case`, isolated DFB scopes, SFC ST linting, recursive `ARRAY[...] OF <T>` & DDT/DFB type checks, multi-word `%MW` interval overlaps, line-shift-insensitive `diff_validations`, dedicated IL scanning, and DFB `VAR_EXTERNAL` xref resolution.
+
+### COM Runtime Resilience, `ComScope` RAII & Atomic Screens
+- **Hang & crash recovery (`src/runtime/mod.rs`, `windows.rs`, `diagnostics.rs`, `main.rs`)**: added `CE_COM_TIMEOUT` (default 120 s) with `CoEnableCallCancellation` / `CoCancelCall` watchdog, wedged-worker detection and fresh worker respawn, bounded `CE_SHUTDOWN_TIMEOUT`, `IMessageFilter` retries for `RPC_E_CALL_REJECTED`/`RPC_E_SERVERCALL_RETRYLATER`, `EXCEPINFO.scode` promotion, dead-server handle purging (`control_expert_disconnected`), `catch_unwind` STA panic isolation, and a non-blocking bounded-channel `stderr` diagnostic logger.
+- **RAII `ComScope` & atomic `ce_screens_import` (`src/com_scope.rs`, `src/screens.rs`)**: `ComScope` now implements `Drop` via `Runtime::release_detached` and recursively tracks `$object` handles in `outputs` and arrays; `screens::replace` runs under an exclusive runtime lock, compares canonicalized case-insensitive paths, verifies via a unique temp file, and decodes UTF-16/Windows-1252 `.XFM` files.
+
+### Caching, Rendering, Architecture & LLM Ergonomics
+- **Modular server & async safety (`src/server.rs`, `src/tools/*`, `src/xef/query.rs`)**: decomposed `src/server.rs` (1,726 -> ~280 lines) into 5 composable `#[tool_router]` modules, bounded offline blocking jobs with a 4-permit semaphore + cooperative cancellation flag, skipped COM STA startup under `--profile offline`, typed `ErrorCode` with exhaustive hints, and added `#![deny(clippy::print_stdout)]`.
+- **`XefCache` v2, XSD timeout & render bounds (`src/xef/cache.rs`, `xsd.rs`, `render.rs`, `render_png.rs`, `doc.rs`)**: canonical-path cache keying with 256 MiB byte budget, content fingerprinting, singleflight deduplication, poisoned-mutex recovery, and `OnceLock` cached `CrossRefReport`; removed unused `ProjectDoc.raw_xml`; added `CE_XSD_TIMEOUT_SECS` (30 s) and local-only schema resolver; enforced 8192 px / 24 MP canvas caps, Win32 system color mapping, and complete Markdown escaping.
+- **Token efficiency, coherent profiles & ranked search (`src/catalog.rs`, `prompts.rs`, `resources.rs`, `suggest.rs`)**: uniform `PageMeta` pagination, global `CE_MCP_MAX_RESPONSE_BYTES` (60 KiB) budget, compact summaries without double-payload bloat for >4 KiB results, dynamic profile/read-only prompt & instruction filtering, `ce://guide/codes` error/lint reference, ranked `ce_api_search` with live policy status and `invocable_only` default, and `#[schemars(range(...))]` limits.
+
+### Multi-Version Onboarding, CI/Release & Binary Footprint
+- **Multi-version decoupling (`src/versions/*`, `scripts/extract_typelibs.ps1`, `build_catalog.py`)**: moved COM transport constants into `Profile.com` (`ComQuirks`), resolved `HKCR\CLSID\...\LocalServer32|InprocServer32` + `LoadRegTypeLib` in `ce_probe`, fixed `REG_EXPAND_SZ` expansion and numeric version sorting, and hardened extraction/catalog scripts for variable `pserver.dll` resource counts.
+- **Supply-chain CI & smaller release binary (`build.rs`, `Cargo.toml`, `.github/workflows/*`)**: SHA-pinned Actions, least-privilege `permissions`, `--locked` builds, restored `ubuntu-latest` + MSRV `1.90.0` + `cargo-audit` jobs, split `build`/`publish` release workflow with tag-vs-`Cargo.toml` check, pruned 15 unused crates (`170 -> 155`), compacted embedded catalog JSON in `build.rs` (-1.11 MiB), aligned `mcp.json`/`codex-mcp.toml`, and added `tests/cli_bin.rs`.
+
 ## [1.0.0] - 2026-12-01
 
 Major upgrade inspired by [`vijeo-mcp`](https://github.com/jcostasuarez/vijeo-mcp), bringing offline-first pure-Rust PLC project analysis, official Control Expert XSD validation, PNG multimodal screen previews, atomic multi-domain batch editing, non-blocking async execution with progress & cancellation, Windows Registry auto-discovery, MCP resources & prompts, tool profiles, standalone CLI diagnostics/CI checking, and static-CRT release packaging alongside the full EcoStruxure Control Expert 15.1 COM/UDE bridge.
@@ -52,5 +80,6 @@ First public release. Earlier versions (0.1.x) were never published; the **Chang
 ### Fixed
 - `ce_screens_import` listed each changed screen twice in `differences` when two or more screens changed.
 
+[1.1.0]: https://github.com/jcostasuarez/controlexpert-com-mcp/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/jcostasuarez/controlexpert-com-mcp/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/jcostasuarez/controlexpert-com-mcp/releases/tag/v0.2.0

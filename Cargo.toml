@@ -1,6 +1,6 @@
 [package]
 name = "controlexpert-com-mcp"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Unofficial offline-first and COM/UDE automation MCP server for EcoStruxure Control Expert 15.1, built with RMCP"

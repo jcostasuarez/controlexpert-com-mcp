@@ -10,12 +10,13 @@ An offline-first and COM/UDE automation **Model Context Protocol (MCP)** server 
 
 ### What It Offers
 
-- **Offline-first in milliseconds (even without Control Expert installed)**: reads, validates, lints, diffs, documents, renders, and atomically edits `.XEF`, `.ZEF` (ZIP archive preserving DTM entries), `.XSY`, `.XVM`, `.XFM`, `.XDD`, `.XDB`, `.XST`/`.XBD`/`.XLD`/`.XTB` files directly in pure Rust with an mtime/size-keyed in-memory `XefCache`.
-- **Pre-build static validator, official XSD validation & IEC 61131-3 ST linter**: detects invalid IEC identifiers, case-insensitive duplicates, `%MW`/`%MD`/`%MF` memory word overlaps, broken variable links across ST/FBD/LD/SFC/animation tables/screens, missing task sections, constant assignments, and unbalanced ST blocks — plus official Control Expert `SrcXmlSchema/*.xsd` validation (`ce_xef_xsd_validate`) and headless CI checking (`check --format sarif`).
-- **Atomic offline batch transactions (`ce_xef_batch`)**: chains `variables`, `ddts`, `sections`, `animation_tables`, `dfb_sections`, and `screens` edits in memory, validates before/after (`validation_diff`), rolls back automatically on regressions, and writes atomically with roundtrip verification and `--protect` directory guards.
-- **Visual operator screen SVG & PNG multimodal preview & safe `.XFM` roundtrip**: inspects and renders `<IOScreen>` to SVG 1.1 and pure-Rust PNG (`save_png`, MCP multimodal `include_image: true`) with `out_of_bounds` / `overlap` detection (`ce_screens_inspect`, `ce_screens_render`), alongside safe COM delete-and-reimport replacement (`ce_screens_export`, `ce_screens_import`).
-- **Full COM/UDE 15.1 automation & Windows Registry auto-discovery**: embeds the 15.1 type-library catalog (1,277 operations across 120 interfaces and 17 type libraries; 1,178 IDispatch contracts), auto-discovers local Control Expert installations via Windows Registry and Program Files, provides high-level RAII wrappers (`ce_project_info`, `ce_project_export_xef`, `ce_project_analyze`, `ce_project_save`), and enforces startup `CE_MCP_ALLOW_*` execution policies, headless-only sessions, and read-only viewer (`ce_viewer_open`).
-- **Full MCP ergonomics & responsive async execution**: `--profile full|offline|compact`, 3 MCP Resources (`ce://guide/*`), 5 MCP Prompts, non-blocking `spawn_blocking` execution with cooperative cancellation and `notifications/progress` updates for heavy offline tasks, Levenshtein *"Did you mean...?"* suggestions, structured `{code, message, hint}` errors, CLI `--doctor` / `--bench` / `check`, and standalone static-CRT Windows x64 builds.
+- **Offline-first in milliseconds (even without Control Expert installed)**: reads, validates, lints, diffs, documents, renders, and atomically edits `.XEF`, `.ZEF` (ZIP archive preserving DTM/FDT binary entries byte-for-byte via `raw_copy_file`), `.XSY`, `.XVM`, `.XFM`, `.XDD`, `.XDB`, `.XST`/`.XBD`/`.XLD`/`.XTB` files directly in pure Rust with a canonical-path, singleflight, byte-budgeted (256 MiB) `XefCache` and cached `OnceLock` cross-references.
+- **Pre-build static validator, official XSD validation & IEC 61131-3 ST linter**: detects invalid IEC identifiers (while allowing real Control Expert pin/variable names like `IN`, `Q`, `PT`, `PV`, `CV`, `S`, `R`, `ON`), case-insensitive duplicates, multi-word `%MW`/`%MD`/`%MF` interval overlaps (including arrays, strings, and DDTs), broken variable links across ST/IL/FBD/LD/SFC/animation tables/screens, isolated DFB scopes, `Arr[i].Field` chains, `=>` output bindings, constant assignments, and unbalanced ST blocks — plus timeout-guarded official Control Expert `SrcXmlSchema/*.xsd` validation (`ce_xef_xsd_validate`) and headless CI checking (`check --format sarif`).
+- **Atomic offline batch transactions (`ce_xef_batch`)**: chains `variables`, `ddts`, `sections`, `animation_tables`, `dfb_sections`, and `screens` edits in memory, inserts top-level XML elements in canonical `FefExchangeFile.xsd` `<xs:sequence>` order, preserves `<instanceElementDesc>` initializations in-place, normalizes Windows-1252 / UTF-16 prologs to UTF-8, validates before/after (`validation_diff` insensitive to line-number shifts), rolls back automatically on regressions, and writes atomically via Win32 `MoveFileExW` under a unified `PathPolicy`.
+- **Unified write security (`PathPolicy`) & read-only mode**: `--read-only` / `CE_MCP_READ_ONLY=1` hides and blocks all mutating tools; `--protect` / `CE_MCP_PROTECT` (plus auto-protected Control Expert install dir and `%CommonProgramFiles%\Schneider Electric`) and `--allow-root` / `CE_MCP_ALLOW_ROOTS` guard every write path including `ce_api_call`, `ce_screens_export`/`import`, and in-place `ce_project_save`, rejecting symlinks/reparse points and defaulting to `overwrite: false`.
+- **Visual operator screen SVG & PNG multimodal preview & safe `.XFM` roundtrip**: inspects and renders `<IOScreen>` to SVG 1.1 and pure-Rust PNG (`save_png`, MCP multimodal `include_image: true`) with canvas bounds (`8192 px` / `24 MP`), Win32 system-color mapping, and `out_of_bounds` / `overlap` detection (`ce_screens_inspect`, `ce_screens_render`), alongside serialized atomic COM delete-and-reimport replacement (`ce_screens_export`, `ce_screens_import`).
+- **Resilient COM/UDE 15.1 automation & Windows Registry auto-discovery**: embeds the compacted 15.1 type-library catalog (1,277 operations across 120 interfaces and 17 type libraries; 1,178 IDispatch contracts), verifies the registered `HKCR\CLSID\...\LocalServer32|InprocServer32` binary and `LoadRegTypeLib` metadata, provides RAII `Drop` `ComScope` wrappers (`ce_project_info`, `ce_project_export_xef`, `ce_project_analyze`, `ce_project_save`), guards against COM hangs/crashes with `CE_COM_TIMEOUT` (`CoCancelCall`), `IMessageFilter` retries, `catch_unwind` STA isolation, and non-blocking diagnostic logging, and enforces interface-agnostic `CE_MCP_ALLOW_*` execution policies.
+- **Full MCP ergonomics & token efficiency**: `--profile full|offline|compact` (offline skips spawning the COM STA thread; prompts/instructions adapt dynamically to enabled tools), 3 listed MCP Resources (`ce://guide/*`) plus `ce://guide/codes` error/diagnostic reference, 5 MCP Prompts, uniform `PageMeta` pagination, global `CE_MCP_MAX_RESPONSE_BYTES` (60 KiB) guard, single-payload summaries for large results, ranked `ce_api_search` with live policy status, bounded `spawn_blocking` concurrency with cooperative cancellation and `notifications/progress`, Levenshtein *"Did you mean...?"* suggestions, typed `ErrorCode` hints, CLI `--doctor` / `--bench` / `check`, and standalone static-CRT Windows x64 builds.
 
 ---
 
@@ -33,16 +34,30 @@ cargo build --release
 
 | Option | Description |
 |---|---|
-| `--profile <full\|offline\|compact>` | Exposed MCP tool profile: `full` (**43**), `offline` (**27**), or `compact` (**17** essential tools) |
+| `--profile <full\|offline\|compact>` | Exposed MCP tool profile: `full` (**43**), `offline` (**27**, skips spawning COM STA), or `compact` (**17** essential tools) |
 | `--offline-only` | Alias for `--profile offline` (hides COM session tools) |
-| `--ce-version <auto\|15.1>` | Control Expert profile version: `auto` (default — auto-detects the highest supported local install and falls back to offline mode if none match) or an explicit version such as `15.1` |
+| `--read-only` | Read-only mode (also `CE_MCP_READ_ONLY=1`): hides/blocks all mutating tools and file exports |
+| `--ce-version <auto\|15.1>` | Control Expert profile version (`=` form supported): `auto` (default — auto-detects the highest supported local install and falls back to offline mode if none match) or an explicit version such as `15.1` |
 | `--slow-call-ms <ms>` | Diagnostic wait warning interval for slow COM calls (default: `10000`) |
-| `--protect <dir>` | Write-protected directory where offline/save writes are refused (repeatable) |
+| `--protect <dir>` | Write-protected absolute directory where offline/COM/save writes are refused (repeatable; also `CE_MCP_PROTECT`) |
+| `--allow-root <dir>` | Restrict all file writes to inside one of the specified absolute roots (repeatable; also `CE_MCP_ALLOW_ROOTS`) |
 | `--doctor [--json]` | Checks Windows Registry & Program Files `discovered_installations`, `supported_versions`, resolved `ce_profile`, `pserver.dll`, `SrcXmlSchema`, required env vars, `IntegrityCheck.err`, catalog, and policy |
 | `--bench <path> [--json]` | Cold vs. warm `XefCache` benchmark (parse, overview, cross-refs, static validate, unused audit) |
 | `check <path> [--format text\|json\|sarif] [--fail-on-warnings] [--include-unused]` | Headless CI static validator (exit `0` pass, `1` errors/warnings, `2` CLI/IO error) |
 | `-V`, `--version` | Prints the version and exits |
 | `-h`, `--help` | Prints usage and exits |
+
+### Runtime Environment Tuning
+
+| Environment Variable | Default | Purpose |
+|---|---|---|
+| `CE_MCP_READ_ONLY` | `0` | Set to `1` to enforce read-only mode (same as `--read-only`) |
+| `CE_MCP_PROTECT` | *(empty)* | `;`-separated (Windows) / `:`-separated (Unix) list of additional write-protected absolute directories |
+| `CE_MCP_ALLOW_ROOTS` | *(empty)* | `;`-separated / `:`-separated list of allowed absolute root directories for file writes |
+| `CE_COM_TIMEOUT` | `120` | Seconds before an active COM call is cancelled via `CoCancelCall` (`0` disables) |
+| `CE_SHUTDOWN_TIMEOUT` | `135` | Hard shutdown deadline in seconds before aborting a wedged COM worker |
+| `CE_XSD_TIMEOUT_SECS` | `30` | Timeout in seconds for `ce_xef_xsd_validate` PowerShell `.NET XmlSchemaSet` subprocess |
+| `CE_MCP_MAX_RESPONSE_BYTES` | `61440` | Global response byte budget (60 KiB) before structured truncation with pagination hint |
 
 ### MCP Client Configuration
 
@@ -146,18 +161,18 @@ Heavy offline operations (parsing, validation, XSD validation, diffing, doc expo
 
 ## Execution Policy
 
-The COM policy is locked at process startup via environment variables (exact value `"1"` unlocks; anything else stays blocked):
+The COM policy is locked at process startup via environment variables (exact value `"1"` unlocks; anything else stays blocked). Rules match dangerous verbs **across any interface version** (so future `IProject3`/`IApplication2` members fail closed by default) and are verified by a golden catalog test (`tests/policy_coverage.rs`):
 
 | Capability | Operations | Default | Unlock |
 |---|---|---|---|
-| Build | `IProject` / `IProject2`: `Build`, `BuildAll` | Blocked | `CE_MCP_ALLOW_BUILD=1` |
-| PLC connection | Non-simulator `TargetConnectionOpen`; `SafetyTargetConnectionOpen`; DTM `Connect` | Blocked | `CE_MCP_ALLOW_PLC_CONNECTION=1` |
+| Build | `Build*`, `Rebuild*` across `IProject*` or any interface | Blocked | `CE_MCP_ALLOW_BUILD=1` |
+| PLC connection | Non-simulator `TargetConnectionOpen*`, `SafetyTargetConnectionOpen`, `Connect*`, `UpdateDtmPlcLink` | Blocked | `CE_MCP_ALLOW_PLC_CONNECTION=1` |
 | Simulator connection | `TargetConnectionOpen` with `target=psrConnectToSimulator` | Allowed | — |
-| PLC write | `TransferAllPCtoPLC`, `RestoreDataToPLC`, `TargetSendCommand` to non-simulator; Safety mode switches | Blocked | `CE_MCP_ALLOW_PLC_WRITE=1` |
+| PLC write | `*PCtoPLC*`, `Download*`, `Restore*PLC*`, `Target*Command*` to non-simulator; `SwitchTo*Mode` | Blocked | `CE_MCP_ALLOW_PLC_WRITE=1` |
 | Simulator write | Same transfers/commands after live verification of simulator target | Allowed | — |
-| Security administration | `UnitySecurityServer`, `CsConfigMgr` | Blocked | `CE_MCP_ALLOW_SECURITY_ADMIN=1` |
+| Security administration | `UnitySecurityServer`, `CsConfigMgr`, and any `*Password*` member (including `CheckSafetyProjectPassword`) | Blocked | `CE_MCP_ALLOW_SECURITY_ADMIN=1` |
 | Private APIs | Categories `private`, `internal`, `tests` | Blocked | `CE_MCP_ALLOW_PRIVATE_APIS=1` |
-| Process termination | `KillProcess`, `ExitPServer` | Always blocked | None |
+| Process termination | `Kill*`, `Terminate*`, `Shutdown*`, `ExitPServer` | Always blocked | None |
 | Editable UI | `DisplayStart` other than `psrHmiReadOnly`, `DisplayEditor*`, etc. | Always blocked | None |
 | Analysis | `Analyze`, `InfoBuildState`, `TransferAllPLCToPC`, `SaveDataFromPLC` | Allowed | — |
 
@@ -176,30 +191,28 @@ Adding COM/UDE automation support for another Control Expert release requires no
    ```
    Pass `-InstallDir` / `-OutFile` or `--install-dir` / `--input` / `--output` if Control Expert is installed in a non-default directory.
 
-2. **Add `src/versions/vX_Y.rs`** (for example `src/versions/v15_2.rs`) exporting `pub fn profile() -> Profile` with its `major`/`minor` version, broker ProgID, default install path, and embedded catalog JSON:
+2. **Add `src/versions/vX_Y.rs`** (for example `src/versions/v15_2.rs`) exporting `pub const PROFILE: Profile` with its `major`/`minor` version, default install path, embedded catalog JSON, and `ComQuirks` (reusing `v15_1::COM_QUIRKS` if unchanged):
    ```rust
-   use super::Profile;
+   use super::{v15_1::COM_QUIRKS, Profile};
 
    pub const DEFAULT_INSTALL_DIR: &str =
        r"C:\Program Files (x86)\Schneider Electric\Control Expert 15.2";
 
-   pub fn profile() -> Profile {
-       Profile {
-           version: "15.2",
-           major: 15,
-           minor: 2,
-           broker_progid: "PSBroker.PServerBroker.1",
-           install_dir: DEFAULT_INSTALL_DIR,
-           catalog_json: include_str!("../../control_expert_15_2_api_catalog.json"),
-       }
-   }
+   pub const PROFILE: Profile = Profile {
+       version: "15.2",
+       major: 15,
+       minor: 2,
+       install_dir: DEFAULT_INSTALL_DIR,
+       catalog_json: include_str!("../../control_expert_15_2_api_catalog.json"),
+       com: COM_QUIRKS,
+   };
    ```
 
-3. **Register the profile in `src/versions/mod.rs`** (`pub mod v15_2;`, add `"15.2"` to `Profile::supported_versions()`, `Profile::all()`, and `Profile::select()`) and run the verification suite:
+3. **Register the profile in `src/versions/mod.rs`** (`pub mod v15_2;` and append `&v15_2::PROFILE` to `REGISTERED_PROFILES` — `Profile::supported_versions()`, `Profile::all()`, and `Profile::select()` derive automatically) and run the verification suite:
    ```powershell
    cargo fmt --all -- --check
-   cargo clippy --all-targets -- -D warnings
-   cargo test --all-targets
+   cargo clippy --locked --all-targets -- -D warnings
+   cargo test --locked --all-targets
    ```
 
 ---
