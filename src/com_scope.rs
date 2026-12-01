@@ -14,9 +14,36 @@ const PROJECT_GET: &str = "UnityProServer.IApplication.Project:get";
 /// order when [`ComScope::release`] is called, success or not; handles passed
 /// in by the caller (such as the application handle or an explicit `project`
 /// handle) remain owned by the caller.
+///
+/// If the scope is dropped without `release` (the future was cancelled, timed
+/// out or panicked), the remaining handles are queued for release on the STA,
+/// so a write-access `IProject` never outlives the operation that took it.
 pub(crate) struct ComScope<'a> {
     server: &'a Server,
     held: Vec<String>,
+}
+
+/// Collects every `$object` handle in a COM result, at any depth: `return`,
+/// `outputs`, arrays and nested objects.
+pub(crate) fn collect_objects(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(handle)) = map.get("$object") {
+                found.push(handle.clone());
+            }
+            for (key, nested) in map {
+                if key != "$object" {
+                    collect_objects(nested, found);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_objects(item, found);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl<'a> ComScope<'a> {
@@ -24,6 +51,22 @@ impl<'a> ComScope<'a> {
         Self {
             server,
             held: Vec::new(),
+        }
+    }
+
+    /// Handles acquired so far, oldest first.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> &[String] {
+        &self.held
+    }
+
+    fn track(&mut self, out: &Value) {
+        let mut found = Vec::new();
+        collect_objects(out, &mut found);
+        for handle in found {
+            if !self.held.contains(&handle) {
+                self.held.push(handle);
+            }
         }
     }
 
@@ -38,9 +81,7 @@ impl<'a> ComScope<'a> {
             .map(|(k, v)| ((*k).to_owned(), v.clone()))
             .collect();
         let out = self.server.invoke(handle.to_owned(), api_id, map).await?;
-        if let Some(h) = out["return"]["$object"].as_str() {
-            self.held.push(h.to_owned());
-        }
+        self.track(&out);
         Ok(out)
     }
 
@@ -98,13 +139,27 @@ impl<'a> ComScope<'a> {
         }
     }
 
-    pub async fn release(self) {
-        for handle in self.held.into_iter().rev() {
+    /// Releases the held handles newest first. A handle leaves `held` only
+    /// after its release finished, so cancelling this future hands the rest
+    /// (including the one in flight) to `Drop`.
+    pub async fn release(mut self) {
+        while let Some(handle) = self.held.last().cloned() {
             let _ = self
                 .server
                 .runtime
                 .execute(Action::Release { handle })
                 .await;
+            self.held.pop();
+        }
+    }
+}
+
+impl Drop for ComScope<'_> {
+    fn drop(&mut self) {
+        if !self.held.is_empty() {
+            let mut handles = std::mem::take(&mut self.held);
+            handles.reverse();
+            self.server.runtime.release_detached(handles);
         }
     }
 }

@@ -6,16 +6,23 @@ use crate::{
 };
 use ::windows::{
     Win32::{
-        Foundation::DISP_E_PARAMNOTFOUND,
+        Foundation::{
+            DISP_E_EXCEPTION, DISP_E_PARAMNOTFOUND, DISP_E_TYPEMISMATCH, E_NOINTERFACE, E_POINTER,
+            S_OK,
+        },
+        Media::{
+            Audio::{CoRegisterMessageFilter, IMessageFilter, IMessageFilter_Vtbl},
+            HTASK,
+        },
         Storage::FileSystem::{
             GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
         },
-        System::{Com::*, Ole::*, Variant::*},
+        System::{Com::*, Ole::*, Threading::GetCurrentThreadId, Variant::*},
         UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         },
     },
-    core::{BSTR, GUID, IUnknown, Interface as ComInterface, PCWSTR},
+    core::{BSTR, GUID, HRESULT, IUnknown, Interface as ComInterface, PCWSTR},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -23,6 +30,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::c_void,
     mem::ManuallyDrop,
+    path::PathBuf,
     ptr,
     time::Instant,
     time::{SystemTime, UNIX_EPOCH},
@@ -30,20 +38,178 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-pub struct Apartment;
+const APPLICATION: &str = "UnityProServer.IApplication";
+
+/// One STA per worker thread. Besides `CoInitializeEx` it enables outgoing
+/// call cancellation (so the watchdog can `CoCancelCall` a hung call) and
+/// registers a message filter that retries calls Control Expert rejects while
+/// busy. Both are undone, in reverse order, before `CoUninitialize`.
+pub struct Apartment {
+    thread_id: u32,
+    cancellation: bool,
+    filter_registered: bool,
+    previous_filter: Option<IMessageFilter>,
+}
 impl Apartment {
     pub fn initialize() -> Result<Self> {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         }
-        Ok(Self)
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let cancellation = unsafe { CoEnableCallCancellation(None) }.is_ok();
+        let filter = busy_retry_filter();
+        let mut previous_filter = None;
+        let filter_registered =
+            unsafe { CoRegisterMessageFilter(&filter, Some(&mut previous_filter)) }.is_ok();
+        Ok(Self {
+            thread_id,
+            cancellation,
+            filter_registered,
+            previous_filter,
+        })
+    }
+    /// Cancels the outgoing COM call of this apartment's thread from any thread.
+    pub fn canceller(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let thread_id = self.thread_id;
+        Arc::new(move || cancel_outgoing_call(thread_id))
     }
 }
 impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe {
+            if self.filter_registered {
+                let _ = CoRegisterMessageFilter(self.previous_filter.take().as_ref(), None);
+            }
+            if self.cancellation {
+                let _ = CoDisableCallCancellation(None);
+            }
             CoUninitialize();
         }
+    }
+}
+fn cancel_outgoing_call(thread_id: u32) -> bool {
+    unsafe {
+        // The watchdog thread is not a COM thread; join the MTA for the call.
+        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let cancelled = CoCancelCall(thread_id, 0).is_ok();
+        if initialized {
+            CoUninitialize();
+        }
+        cancelled
+    }
+}
+
+const RETRY_DELAY_MS: u32 = 250;
+const RETRY_LIMIT_MS: u32 = 30_000;
+/// `IMessageFilter::RetryRejectedCall` policy: a call Control Expert rejected
+/// (busy building, analysing or with a blocked UI thread) never ran, so it is
+/// safe to retry every 250 ms for up to 30 s. `u32::MAX` (-1) cancels.
+fn retry_delay(elapsed_ms: u32, reject_type: u32) -> u32 {
+    let retryable = reject_type == SERVERCALL_RETRYLATER.0 as u32
+        || reject_type == SERVERCALL_REJECTED.0 as u32;
+    if retryable && elapsed_ms < RETRY_LIMIT_MS {
+        RETRY_DELAY_MS
+    } else {
+        u32::MAX
+    }
+}
+/// The message filter is a static, immutable COM object: AddRef and Release
+/// are no-ops, so it can never be freed while COM still holds it. A hand-made
+/// vtable avoids depending on `windows-core`'s `implement` macro at runtime.
+#[repr(C)]
+struct StaticFilter {
+    vtable: &'static IMessageFilter_Vtbl,
+}
+// SAFETY: the object has no state; COM only reads its vtable pointer.
+unsafe impl Sync for StaticFilter {}
+static FILTER_VTABLE: IMessageFilter_Vtbl = IMessageFilter_Vtbl {
+    base__: ::windows::core::IUnknown_Vtbl {
+        QueryInterface: filter_query_interface,
+        AddRef: filter_add_ref,
+        Release: filter_release,
+    },
+    HandleInComingCall: filter_handle_incoming_call,
+    RetryRejectedCall: filter_retry_rejected_call,
+    MessagePending: filter_message_pending,
+};
+static BUSY_RETRY_FILTER: StaticFilter = StaticFilter {
+    vtable: &FILTER_VTABLE,
+};
+fn busy_retry_filter() -> IMessageFilter {
+    let raw = &BUSY_RETRY_FILTER as *const StaticFilter as *mut c_void;
+    // SAFETY: a valid IMessageFilter layout whose Release is a no-op.
+    unsafe { IMessageFilter::from_raw(raw) }
+}
+unsafe extern "system" fn filter_query_interface(
+    this: *mut c_void,
+    iid: *const GUID,
+    interface: *mut *mut c_void,
+) -> HRESULT {
+    if interface.is_null() {
+        return E_POINTER;
+    }
+    let iid = unsafe { iid.as_ref() };
+    let known = iid.is_some_and(|iid| *iid == IUnknown::IID || *iid == IMessageFilter::IID);
+    unsafe {
+        *interface = if known { this } else { ptr::null_mut() };
+    }
+    if known { S_OK } else { E_NOINTERFACE }
+}
+unsafe extern "system" fn filter_add_ref(_: *mut c_void) -> u32 {
+    2
+}
+unsafe extern "system" fn filter_release(_: *mut c_void) -> u32 {
+    1
+}
+unsafe extern "system" fn filter_handle_incoming_call(
+    _: *mut c_void,
+    _call_type: u32,
+    _caller: HTASK,
+    _tick_count: u32,
+    _interface: *const INTERFACEINFO,
+) -> u32 {
+    SERVERCALL_ISHANDLED.0 as u32
+}
+unsafe extern "system" fn filter_retry_rejected_call(
+    _: *mut c_void,
+    _callee: HTASK,
+    tick_count: u32,
+    reject_type: u32,
+) -> u32 {
+    retry_delay(tick_count, reject_type)
+}
+unsafe extern "system" fn filter_message_pending(
+    _: *mut c_void,
+    _callee: HTASK,
+    _tick_count: u32,
+    _pending_type: u32,
+) -> u32 {
+    PENDINGMSG_WAITDEFPROCESS.0 as u32
+}
+
+/// HRESULTs meaning the Control Expert server process is gone or restarted.
+const DISCONNECTED_HRESULTS: [u32; 5] = [
+    0x800706BA, // RPC_S_SERVER_UNAVAILABLE (HRESULT_FROM_WIN32)
+    0x80010108, // RPC_E_DISCONNECTED
+    0x80010007, // RPC_E_SERVER_DIED
+    0x80010012, // RPC_E_SERVER_DIED_DNE
+    0x800401FD, // CO_E_OBJNOTCONNECTED
+];
+fn disconnected_hresult(hresult: &str) -> bool {
+    DISCONNECTED_HRESULTS
+        .iter()
+        .any(|code| format!("0x{code:08X}") == hresult)
+}
+/// `DISP_E_EXCEPTION` only says "see EXCEPINFO": the real error is `scode`,
+/// or, when that is zero, the application-defined `wCode`.
+fn exception_hresult(scode: i32, wcode: u16) -> Option<HRESULT> {
+    if scode != 0 {
+        Some(HRESULT(scode))
+    } else if wcode != 0 {
+        // MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, wCode).
+        Some(HRESULT((0x8004_0000u32 | u32::from(wcode)) as i32))
+    } else {
+        None
     }
 }
 pub fn pump_messages() {
@@ -78,6 +244,12 @@ pub struct State {
     /// COM identities of applications that this server connected to a
     /// controller other than the simulator, until TargetConnectionClose.
     plc_connections: HashSet<usize>,
+    /// Discovered installations (JSON) and the resolved install directory.
+    /// Computed once and refreshed only by an explicit probe: discovery walks
+    /// the registry and file system, which must not happen on every CoCreate.
+    installation: Option<(Value, PathBuf)>,
+    /// Set once the installed pserver.dll matched the profile.
+    version_verified: bool,
 }
 impl State {
     #[cfg(test)]
@@ -90,6 +262,8 @@ impl State {
             catalog,
             objects: HashMap::new(),
             plc_connections: HashSet::new(),
+            installation: None,
+            version_verified: false,
             next_id: 0,
             nonce: format!(
                 "{:x}-{:x}",
@@ -171,14 +345,75 @@ impl State {
             .collect();
         ordered.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
         let count = ordered.len();
+        let mut released_apps = Vec::new();
         for (_, handle) in ordered {
-            self.objects.remove(&handle);
+            if let Some(object) = self.objects.remove(&handle)
+                && object.interface.as_deref() == Some(APPLICATION)
+                && let Ok(identity) = object.value.cast::<IUnknown>()
+            {
+                released_apps.push(identity.as_raw() as usize);
+            }
         }
+        self.forget_plc_connections(&released_apps);
         count
     }
+    /// A PLC connection flag lives as long as some handle still reaches that
+    /// application; afterwards a reused COM address must not inherit it.
+    fn forget_plc_connections(&mut self, released_apps: &[usize]) {
+        if released_apps.is_empty() || self.plc_connections.is_empty() {
+            return;
+        }
+        let remaining: HashSet<usize> = self
+            .objects
+            .values()
+            .filter_map(|o| o.value.cast::<IUnknown>().ok())
+            .map(|identity| identity.as_raw() as usize)
+            .collect();
+        for identity in released_apps {
+            if !remaining.contains(identity) {
+                self.plc_connections.remove(identity);
+            }
+        }
+    }
     pub fn run(&mut self, action: Action, trace: &Trace) -> Result<Value> {
+        match self.dispatch(action, trace) {
+            Err(error) if error.hresult.as_deref().is_some_and(disconnected_hresult) => {
+                Err(self.disconnected(error))
+            }
+            other => other,
+        }
+    }
+    /// Control Expert crashed, was closed or restarted: every proxy is dead.
+    /// Purge them so `application_ready` closes the gate, and say how to recover.
+    fn disconnected(&mut self, cause: Error) -> Error {
+        let released = self.release_handles(&self.handles_since(0));
+        self.plc_connections.clear();
+        let mut error = Error::new(
+            "control_expert_disconnected",
+            format!(
+                "Control Expert is no longer reachable ({}): the COM server crashed, was closed or restarted. All {released} COM handles of this session were released.",
+                cause.message
+            ),
+        )
+        .with_hint(
+            "Start a new session with ce_session_start; previous handles are invalid. Unsaved changes of the lost session cannot be recovered through COM.",
+        );
+        error.hresult = cause.hresult.clone();
+        error.details = Some(json!({
+            "original_code": cause.code,
+            "original_details": cause.details,
+            "released_objects": released,
+            "application_ready": false,
+            "required_tool": "ce_session_start",
+        }));
+        error
+    }
+    fn dispatch(&mut self, action: Action, trace: &Trace) -> Result<Value> {
         match action {
-            Action::Probe => self.probe(),
+            Action::Probe => {
+                self.version_verified = false;
+                self.probe(true)
+            }
             Action::SessionStart { file_path } => self
                 .session_start(file_path, trace)
                 .map_err(Error::with_activation_guidance),
@@ -218,9 +453,13 @@ impl State {
                 self.store(value.cast()?, Some(interface))
             }
             Action::Release { handle } => {
-                self.objects.remove(&handle).ok_or_else(|| {
-                    Error::new("invalid_handle", "Object already released or unknown")
-                })?;
+                if !self.objects.contains_key(&handle) {
+                    return Err(Error::new(
+                        "invalid_handle",
+                        "Object already released or unknown",
+                    ));
+                }
+                self.release_handles(std::slice::from_ref(&handle));
                 Ok(json!({"released":handle}))
             }
             Action::Objects => Ok(
@@ -228,6 +467,7 @@ impl State {
             ),
             Action::Reset => {
                 let n = self.release_handles(&self.handles_since(0));
+                self.plc_connections.clear();
                 Ok(
                     json!({"released_objects":n,"note":"COM references were released; no project was saved or closed."}),
                 )
@@ -271,13 +511,22 @@ impl State {
             "timings_ms":{"broker_activation":broker_ms,"application_open_or_create":opening_ms,"total":started.elapsed().as_millis()}}),
         )
     }
-    fn probe(&self) -> Result<Value> {
-        let discovered = crate::versions::discover_installations();
-        let path = self
-            .catalog
-            .profile
-            .resolved_install_dir()
-            .join("pserver.dll");
+    fn installation(&mut self, refresh: bool) -> (Value, PathBuf) {
+        if refresh || self.installation.is_none() {
+            let discovered = crate::versions::discover_installations();
+            let profile = &self.catalog.profile;
+            let dir = discovered
+                .iter()
+                .find(|installation| profile.matches_installation(installation))
+                .map(|installation| installation.install_dir.clone())
+                .unwrap_or_else(|| PathBuf::from(profile.install_dir));
+            self.installation = Some((json!(discovered), dir));
+        }
+        self.installation.clone().unwrap_or_default()
+    }
+    fn probe(&mut self, refresh: bool) -> Result<Value> {
+        let (discovered, install_dir) = self.installation(refresh);
+        let path = install_dir.join("pserver.dll");
         let version = file_version(&path)?;
         Ok(
             json!({"platform":"windows","profile":self.catalog.profile.version,"installed_version":version,
@@ -288,8 +537,11 @@ impl State {
             "compatibility_scope":"Only the installation and version of pserver.dll; does not verify that the Control Expert COM server can start."}),
         )
     }
-    fn ensure_version(&self) -> Result<()> {
-        let p = self.probe()?;
+    fn ensure_version(&mut self) -> Result<()> {
+        if self.version_verified {
+            return Ok(());
+        }
+        let p = self.probe(false)?;
         if p["compatible"] != true {
             return Err(Error::new(
                 "version_mismatch",
@@ -299,6 +551,7 @@ impl State {
                 ),
             ));
         }
+        self.version_verified = true;
         Ok(())
     }
     fn create(&mut self, class_id: &str) -> Result<Value> {
@@ -311,26 +564,29 @@ impl State {
                 "Start Control Expert through ce_session_start or the broker methods; activating the application directly does not guarantee a headless start.",
             ));
         }
-        let class = self.catalog.coclass(class_id)?;
-        self.policy.check_category(
-            "coclass",
-            class_id,
-            class["category"].as_str().unwrap_or(""),
-        )?;
+        let (guid, interface) = {
+            let class = self.catalog.coclass(class_id)?;
+            self.policy.check_category(
+                "coclass",
+                class_id,
+                class["category"].as_str().unwrap_or(""),
+            )?;
+            let guid = parse_guid(class["clsid"].as_str().unwrap_or(""))?;
+            let lib = class_id.rsplit_once('.').map_or(class_id, |(lib, _)| lib);
+            let interface = class["interfaces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|i| {
+                    i["flags"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("FDEFAULT") && !s.contains("FSOURCE"))
+                })
+                .and_then(|i| i["name"].as_str())
+                .map(|n| format!("{lib}.{n}"));
+            (guid, interface)
+        };
         self.ensure_version()?;
-        let guid = parse_guid(class["clsid"].as_str().unwrap_or(""))?;
-        let lib = class_id.rsplit_once('.').unwrap().0;
-        let interface = class["interfaces"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| {
-                i["flags"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("FDEFAULT") && !s.contains("FSOURCE"))
-            })
-            .and_then(|i| i["name"].as_str())
-            .map(|n| format!("{lib}.{n}"));
         let object: IUnknown =
             unsafe { CoCreateInstance(&guid, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER)? };
         self.store(object, interface)
@@ -355,14 +611,12 @@ impl State {
             if op.id != "UnityProServer.IApplication.DisplayStart:method" {
                 return Err(policy::viewer_blocked(op));
             }
+            let mode = first_parameter(op)?;
             let read_only = self
                 .catalog
-                .symbolic_enum(&op.parameters[0].com_type, "psrHmiReadOnly")?;
+                .symbolic_enum(&mode.com_type, "psrHmiReadOnly")?;
             let requested = match arguments.get("OptionReadWrite") {
-                Some(Value::String(name)) => self
-                    .catalog
-                    .symbolic_enum(&op.parameters[0].com_type, name)
-                    .ok(),
+                Some(Value::String(name)) => self.catalog.symbolic_enum(&mode.com_type, name).ok(),
                 value => value.cloned(),
             };
             if requested.as_ref() != Some(&read_only)
@@ -479,14 +733,35 @@ impl State {
         let description = unsafe { ManuallyDrop::take(&mut ex.bstrDescription) }.to_string();
         let help = unsafe { ManuallyDrop::take(&mut ex.bstrHelpFile) }.to_string();
         if let Err(e) = invocation {
+            let dispatch_hresult = e.code();
             let mut error = Error::from(e);
+            let exception = dispatch_hresult == DISP_E_EXCEPTION;
+            // Promote the real error so classification and traces see it.
+            if let Some(code) = exception_hresult(ex.scode, ex.wCode).filter(|_| exception) {
+                error.hresult = Some(format!("0x{:08X}", code.0 as u32));
+                error.message = ::windows::core::Error::from_hresult(code).message();
+            }
             if !description.is_empty() {
                 error.message = description;
             }
-            error.details = Some(
-                json!({"api_id":op.id,"source":source,"exception_scode":format!("0x{:08X}",ex.scode as u32),"help_file":help,
-                "argument":(arg_error as usize).checked_add(1).and_then(|n|op.parameters.len().checked_sub(n)).and_then(|i|op.parameters.get(i)).map(|p|&p.name)}),
-            );
+            let mut details = json!({"api_id":op.id,"source":source,"exception_scode":format!("0x{:08X}",ex.scode as u32),"help_file":help});
+            if exception {
+                details["dispatch_hresult"] = json!(format!("0x{:08X}", dispatch_hresult.0 as u32));
+                if ex.wCode != 0 {
+                    details["exception_wcode"] = json!(ex.wCode);
+                }
+            }
+            // puArgErr is only defined for these two failures.
+            if dispatch_hresult == DISP_E_TYPEMISMATCH || dispatch_hresult == DISP_E_PARAMNOTFOUND {
+                details["argument"] = json!(
+                    (arg_error as usize)
+                        .checked_add(1)
+                        .and_then(|n| op.parameters.len().checked_sub(n))
+                        .and_then(|i| op.parameters.get(i))
+                        .map(|p| &p.name)
+                );
+            }
+            error.details = Some(details);
             if op.interface == "UnityProBroker.IPServerBroker"
                 && (op.name.starts_with("NewApplication") || op.name.starts_with("OpenApplication"))
             {
@@ -554,7 +829,7 @@ impl State {
         let operation = self.catalog.operation(id)?.clone();
         let read_only = self
             .catalog
-            .symbolic_enum(&operation.parameters[0].com_type, "psrHmiReadOnly")?;
+            .symbolic_enum(&first_parameter(&operation)?.com_type, "psrHmiReadOnly")?;
         let arguments = BTreeMap::from([
             ("OptionReadWrite".into(), read_only),
             ("comandLine".into(), json!("")),
@@ -669,7 +944,17 @@ impl State {
                             "Blocked: the simulator target of the owning application could not be verified. Writing to a PLC requires an explicit unlock.",
                         );
                         if let Err(cause) = verification {
-                            error.details.as_mut().unwrap()["verification_error"] = json!(cause);
+                            let cause = json!(cause);
+                            if let Some(details) =
+                                error.details.as_mut().and_then(Value::as_object_mut)
+                            {
+                                details.insert("verification_error".into(), cause);
+                            } else {
+                                let original = error.details.take();
+                                error.details = Some(
+                                    json!({"original_details":original,"verification_error":cause}),
+                                );
+                            }
                         }
                         Err(error)
                     }
@@ -1113,6 +1398,14 @@ impl Drop for State {
 
 fn parse_guid(value: &str) -> Result<GUID> {
     GUID::try_from(value.trim_matches(['{', '}'])).map_err(|_| Error::invalid("Invalid GUID"))
+}
+fn first_parameter(op: &Operation) -> Result<&crate::catalog::Parameter> {
+    op.parameters.first().ok_or_else(|| {
+        Error::new(
+            "invalid_catalog",
+            format!("{} has no parameters in the catalog", op.id),
+        )
+    })
 }
 fn query_dispatch(obj: &IUnknown, iid: &str) -> Result<IDispatch> {
     let guid = parse_guid(iid)?;

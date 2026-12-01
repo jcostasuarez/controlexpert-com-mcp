@@ -95,7 +95,26 @@ impl IDispatch_Impl for Fixture_Impl {
                 (*ex).bstrDescription =
                     ManuallyDrop::new(BSTR::from("Fixture rejected the second argument"));
                 (*ex).bstrSource = ManuallyDrop::new(BSTR::from("fixture"));
+                (*ex).scode = 0x80004005u32 as i32; // E_FAIL
                 *arg_error = 0;
+                return Err(::windows::core::Error::from_hresult(HRESULT(
+                    0x80020009u32 as i32,
+                )));
+            }
+            if self.mode == 10 {
+                (*ex).bstrDescription = ManuallyDrop::new(BSTR::from("Application wCode error"));
+                (*ex).wCode = 0x03E8; // 1000 -> 0x800403E8
+                return Err(::windows::core::Error::from_hresult(HRESULT(
+                    0x80020009u32 as i32,
+                )));
+            }
+            if self.mode == 11 {
+                *arg_error = 0;
+                return Err(::windows::core::Error::from_hresult(DISP_E_TYPEMISMATCH));
+            }
+            if self.mode == 12 {
+                (*ex).bstrDescription = ManuallyDrop::new(BSTR::from("RPC server unavailable"));
+                (*ex).scode = 0x800706BAu32 as i32; // RPC_S_SERVER_UNAVAILABLE
                 return Err(::windows::core::Error::from_hresult(HRESULT(
                     0x80020009u32 as i32,
                 )));
@@ -1020,27 +1039,38 @@ fn out_arguments_are_real_byrefs_and_appear_in_outputs() {
     assert_eq!(result["outputs"]["plVersionAutoIncrementset"], 103);
 }
 #[test]
-fn exceptions_preserve_hresult_description_and_argument_name() {
+fn exceptions_promote_scode_and_wcode_and_gate_argument_name() {
     let _apartment = Apartment::initialize().unwrap();
+    // DISP_E_EXCEPTION with scode promotes scode and does not attach bogus argument name.
     let (mut s, h, _) = setup("UnityProServer.ISections", 2);
     let op = s
         .catalog
         .operation("UnityProServer.ISections.Add:method")
         .unwrap()
         .clone();
-    let error = s
-        .call(
-            &h,
-            &op,
-            &BTreeMap::from([
-                ("SectionName".into(), json!("Test")),
-                ("Language".into(), json!(0)),
-            ]),
-        )
-        .unwrap_err();
-    assert_eq!(error.hresult.as_deref(), Some("0x80020009"));
-    assert_eq!(error.details.unwrap()["argument"], "Language");
+    let args = BTreeMap::from([
+        ("SectionName".into(), json!("Test")),
+        ("Language".into(), json!(0)),
+    ]);
+    let error = s.call(&h, &op, &args).unwrap_err();
+    assert_eq!(error.hresult.as_deref(), Some("0x80004005"));
+    let details = error.details.unwrap();
+    assert_eq!(details["dispatch_hresult"], "0x80020009");
+    assert_eq!(details["exception_scode"], "0x80004005");
+    assert!(details.get("argument").is_none());
     assert!(error.message.contains("Fixture rejected"));
+
+    // DISP_E_EXCEPTION with wCode (and scode == 0) derives FACILITY_ITF HRESULT.
+    let (mut s, h, _) = setup("UnityProServer.ISections", 10);
+    let error = s.call(&h, &op, &args).unwrap_err();
+    assert_eq!(error.hresult.as_deref(), Some("0x800403E8"));
+    assert_eq!(error.details.unwrap()["exception_wcode"], 0x03E8);
+
+    // DISP_E_TYPEMISMATCH attaches the failing argument name.
+    let (mut s, h, _) = setup("UnityProServer.ISections", 11);
+    let error = s.call(&h, &op, &args).unwrap_err();
+    assert_eq!(error.hresult.as_deref(), Some("0x80020005"));
+    assert_eq!(error.details.unwrap()["argument"], "Language");
 }
 #[test]
 fn property_put_supplies_the_named_dispatch_argument() {
@@ -1188,4 +1218,135 @@ fn reset_and_drop_release_real_com_references_newest_first() {
             .iter()
             .all(|(_, thread)| *thread == std::thread::current().id())
     );
+}
+
+#[test]
+fn disconnected_hresult_purges_all_handles_and_plc_connections() {
+    let _apartment = Apartment::initialize().unwrap();
+    let mut state = policy_state(ExecutionPolicy {
+        allow_plc_connection: true,
+        ..Default::default()
+    });
+    let (app, project, _, _) = add_policy_app(&mut state, 0);
+    app_call(
+        &mut state,
+        &app,
+        OPEN,
+        connect(&project, json!("psrConnectToPlc")),
+    )
+    .unwrap();
+    assert!(!state.plc_connections.is_empty());
+
+    // Add a fixture that returns DISP_E_EXCEPTION with promoted RPC_S_SERVER_UNAVAILABLE.
+    let mut catalog = Catalog::load(crate::versions::Profile::select("15.1").unwrap()).unwrap();
+    for interface in [
+        "UnityProServer.IProject",
+        "UnityProServer.IProject2",
+        "UnityProServer.IApplication",
+        "UnityProServer.ISections",
+    ] {
+        catalog.interfaces.get_mut(interface).unwrap().guid = format!("{:?}", IDispatch::IID);
+    }
+    state.catalog = Arc::new(catalog);
+    let dead: IDispatch = Fixture {
+        mode: 12,
+        calls: Arc::new(Mutex::new(Vec::new())),
+        on_drop: None,
+    }
+    .into();
+    let dead_handle = state
+        .store(
+            dead.cast().unwrap(),
+            Some("UnityProServer.ISections".into()),
+        )
+        .unwrap()["$object"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(state.objects.len(), 3);
+
+    let op = state
+        .catalog
+        .operation("UnityProServer.ISections.Add:method")
+        .unwrap()
+        .clone();
+    let err = state
+        .run(
+            Action::Call {
+                handle: dead_handle,
+                operation: Box::new(op),
+                arguments: BTreeMap::from([
+                    ("SectionName".into(), json!("Test")),
+                    ("Language".into(), json!(0)),
+                ]),
+            },
+            &Trace::new(1, "api_call", None),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "control_expert_disconnected");
+    assert_eq!(err.hresult.as_deref(), Some("0x800706BA"));
+    assert_eq!(err.details.as_ref().unwrap()["released_objects"], 3);
+    assert_eq!(
+        err.details.as_ref().unwrap()["required_tool"],
+        "ce_session_start"
+    );
+    assert!(state.objects.is_empty());
+    assert!(state.plc_connections.is_empty());
+    assert!(!state.application_ready());
+}
+
+#[test]
+fn plc_connections_are_cleared_on_app_release_and_reset() {
+    let _apartment = Apartment::initialize().unwrap();
+    let mut state = policy_state(ExecutionPolicy {
+        allow_plc_connection: true,
+        ..Default::default()
+    });
+    let (app, project, _, _) = add_policy_app(&mut state, 0);
+    app_call(
+        &mut state,
+        &app,
+        OPEN,
+        connect(&project, json!("psrConnectToPlc")),
+    )
+    .unwrap();
+    assert_eq!(state.plc_connections.len(), 1);
+    state
+        .run(
+            Action::Release { handle: app },
+            &Trace::new(1, "release", None),
+        )
+        .unwrap();
+    assert!(state.plc_connections.is_empty());
+
+    let (app2, project2, _, _) = add_policy_app(&mut state, 0);
+    app_call(
+        &mut state,
+        &app2,
+        OPEN,
+        connect(&project2, json!("psrConnectToPlc")),
+    )
+    .unwrap();
+    assert_eq!(state.plc_connections.len(), 1);
+    state
+        .run(Action::Reset, &Trace::new(2, "reset", None))
+        .unwrap();
+    assert!(state.plc_connections.is_empty());
+}
+
+#[test]
+fn message_filter_retry_policy_is_bounded() {
+    assert_eq!(
+        retry_delay(0, SERVERCALL_RETRYLATER.0 as u32),
+        RETRY_DELAY_MS
+    );
+    assert_eq!(
+        retry_delay(RETRY_LIMIT_MS - 1, SERVERCALL_REJECTED.0 as u32),
+        RETRY_DELAY_MS
+    );
+    assert_eq!(
+        retry_delay(RETRY_LIMIT_MS, SERVERCALL_RETRYLATER.0 as u32),
+        u32::MAX
+    );
+    assert_eq!(retry_delay(0, SERVERCALL_ISHANDLED.0 as u32), u32::MAX);
 }

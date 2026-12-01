@@ -5,7 +5,7 @@ use controlexpert_com_mcp::{
     versions::Profile,
 };
 use rmcp::{ServiceExt, transport::stdio};
-use std::process::ExitCode;
+use std::{process::ExitCode, time::Duration};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -89,14 +89,31 @@ async fn main() -> ExitCode {
     }
     .await;
 
-    let shutdown = runtime.shutdown().await;
+    let hard_deadline = runtime
+        .shutdown_timeout()
+        .saturating_add(Duration::from_secs(2));
+    let shutdown = tokio::time::timeout(hard_deadline, runtime.shutdown()).await;
     if let Err(e) = serving {
         eprintln!("{SERVER_NAME}: MCP transport error: {e}");
+        if !matches!(shutdown, Ok(Ok(()))) {
+            // Avoid hanging in process/runtime teardown when COM is wedged.
+            std::process::exit(1);
+        }
         return ExitCode::FAILURE;
     }
-    if let Err(e) = shutdown {
-        eprintln!("{SERVER_NAME}: shutdown error: {e}");
-        return ExitCode::FAILURE;
+    match shutdown {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(e)) => {
+            eprintln!("{SERVER_NAME}: shutdown error: {e}");
+            // A wedged COM STA thread will not exit on its own; force clean process exit.
+            std::process::exit(1);
+        }
+        Err(_) => {
+            eprintln!(
+                "{SERVER_NAME}: shutdown exceeded hard deadline ({} ms); exiting",
+                hard_deadline.as_millis()
+            );
+            std::process::exit(1);
+        }
     }
-    ExitCode::SUCCESS
 }
