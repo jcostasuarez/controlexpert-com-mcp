@@ -7,6 +7,7 @@ an application/project, writes to a project, connects to a PLC, or downloads.
 policy-blocked operations are rejected before reaching COM.
 """
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -42,8 +43,42 @@ ELSE
 END_IF;
 </STSource>
   </program>
+  <IOScreen version="V1.0">
+    <screen name="SmokeScreen" screenX="320" screenY="200" BKColor="15790320" valScreen="1">
+      <object objectID="9" description="20 30 140 80 0|Run|">
+        <varPilot name="RunCmd" typeName="BOOL" description="toggle"></varPilot>
+      </object>
+    </screen>
+  </IOScreen>
 </FEFExchangeFile>
 """
+
+
+def _finish_child(proc, t_out, t_err, err_buf, label, wait_timeout=30, kill_on_timeout=True):
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=wait_timeout)
+    except subprocess.TimeoutExpired as exc:
+        if kill_on_timeout:
+            proc.kill()
+            proc.wait(timeout=5)
+            t_out.join(timeout=1)
+            t_err.join(timeout=1)
+            raise RuntimeError(
+                f'{label} timed out on shutdown (PID {proc.pid}); process killed.\n'
+                + ''.join(err_buf)
+            ) from exc
+        raise RuntimeError(
+            f'Shutdown is still pending (PID {proc.pid}). The process is not killed: COM may still be running.\n'
+            + ''.join(err_buf)
+        ) from exc
+    t_out.join(timeout=1)
+    t_err.join(timeout=1)
+    if proc.returncode:
+        raise RuntimeError(f'{label} exit {proc.returncode}: ' + ''.join(err_buf))
 
 
 def list_profile_tools(exe, profile, env, protocol, timeout):
@@ -106,17 +141,13 @@ def list_profile_tools(exe, profile, env, protocol, timeout):
         tools = recv_id(2)['tools']
         return {tool['name'] for tool in tools}
     finally:
-        proc.stdin.close()
-        proc.wait(timeout=30)
-        t_out.join(timeout=1)
-        t_err.join(timeout=1)
-        if proc.returncode:
-            raise RuntimeError(f'--profile {profile} server exit {proc.returncode}: ' + ''.join(err))
+        _finish_child(proc, t_out, t_err, err, f'--profile {profile} server', wait_timeout=30, kill_on_timeout=True)
 
 
-def fetch_auto_ce_info(exe, env, protocol, timeout):
+def fetch_session_ce_info(exe, env, protocol, timeout, extra_args=('--ce-version', 'auto')):
+    label = ' '.join(extra_args) if extra_args else 'zero-arg default'
     proc = subprocess.Popen(
-        [str(exe), '--ce-version', 'auto'],
+        [str(exe), *extra_args],
         env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -149,7 +180,7 @@ def fetch_auto_ce_info(exe, env, protocol, timeout):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f'Timed out waiting for response {ident} in --ce-version auto')
+                raise TimeoutError(f'Timed out waiting for response {ident} in {label}')
             item = q.get(timeout=remaining)
             if isinstance(item, Exception):
                 raise item
@@ -177,12 +208,7 @@ def fetch_auto_ce_info(exe, env, protocol, timeout):
         assert value is not None, res
         return value
     finally:
-        proc.stdin.close()
-        proc.wait(timeout=30)
-        t_out.join(timeout=1)
-        t_err.join(timeout=1)
-        if proc.returncode:
-            raise RuntimeError(f'--ce-version auto server exit {proc.returncode}: ' + ''.join(err))
+        _finish_child(proc, t_out, t_err, err, f'{label} server', wait_timeout=30, kill_on_timeout=True)
 
 
 def main():
@@ -193,7 +219,7 @@ def main():
     parser.add_argument('--viewer', action='store_true', help='With --live --session, opens the read-only viewer of the empty session on request')
     parser.add_argument('--protocol', default='2025-11-25')
     parser.add_argument('--request-timeout', type=float, default=300, help='Client wait; does not cancel COM')
-    parser.add_argument('--shutdown-timeout', type=float, default=300, help='Wait for the orderly shutdown; the process is not killed when it expires')
+    parser.add_argument('--shutdown-timeout', type=float, default=300, help='Wait for the orderly shutdown; killed on timeout only when not --live')
     parser.add_argument('--eof-cleanup', action='store_true', help='With --live, keeps a broker reference to verify that closing stdin releases it')
     args = parser.parse_args()
     if args.session and not args.live:
@@ -330,7 +356,11 @@ def main():
             assert key in doctor_report, doctor_report
         assert isinstance(doctor_report['discovered_installations'], list), doctor_report
         checks.append('--doctor --json reports offline_ready, catalog, installation and discovered_installations')
-        auto_info = fetch_auto_ce_info(exe_path, policy_env, args.protocol, args.request_timeout)
+        default_info = fetch_session_ce_info(exe_path, policy_env, args.protocol, args.request_timeout, extra_args=())
+        assert default_info.get('profile') == 'full' and default_info.get('exposed_tools') == 43, default_info
+        assert isinstance(default_info.get('supported_versions'), list) and '15.1' in default_info['supported_versions'], default_info
+        assert default_info.get('selected_version') in default_info['supported_versions'], default_info
+        auto_info = fetch_session_ce_info(exe_path, policy_env, args.protocol, args.request_timeout, extra_args=('--ce-version', 'auto'))
         assert isinstance(auto_info.get('supported_versions'), list) and '15.1' in auto_info['supported_versions'], auto_info
         assert auto_info.get('selected_version') in auto_info['supported_versions'], auto_info
         auto_doctor = subprocess.run([str(exe_path), '--ce-version', 'auto', '--doctor', '--json'], env=policy_env,
@@ -340,26 +370,53 @@ def main():
         assert auto_doctor_report.get('offline_ready') is True, auto_doctor_report
         assert isinstance(auto_doctor_report.get('supported_versions'), list) and '15.1' in auto_doctor_report['supported_versions'], auto_doctor_report
         assert auto_doctor_report.get('ce_profile') in auto_doctor_report['supported_versions'], auto_doctor_report
-        checks.append('--ce-version auto starts cleanly (ce_info + --doctor --json report supported_versions and resolved profile)')
+        checks.append('zero-arg default and --ce-version auto start cleanly (ce_info + --doctor --json)')
         temp_xef = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix='.xef', encoding='utf-8', delete=False) as tf:
                 tf.write(SMOKE_XEF)
                 temp_xef = Path(tf.name)
-            sarif_run = subprocess.run([str(exe_path), 'check', str(temp_xef), '--format', 'sarif'], env=policy_env,
+            temp_xef_abs = str(temp_xef.resolve())
+            sarif_run = subprocess.run([str(exe_path), 'check', temp_xef_abs, '--format', 'sarif'], env=policy_env,
                                        capture_output=True, text=True, encoding='utf-8', timeout=30)
             assert sarif_run.returncode == 0, (sarif_run.returncode, sarif_run.stdout, sarif_run.stderr)
             sarif = json.loads(sarif_run.stdout)
             assert sarif.get('version') == '2.1.0', sarif
-            bench_run = subprocess.run([str(exe_path), '--bench', str(temp_xef), '--json'], env=policy_env,
+            bench_run = subprocess.run([str(exe_path), '--bench', temp_xef_abs, '--json'], env=policy_env,
                                        capture_output=True, text=True, encoding='utf-8', timeout=30)
             assert bench_run.returncode == 0, (bench_run.returncode, bench_run.stdout, bench_run.stderr)
             bench = json.loads(bench_run.stdout)
             assert bench['timings_ms']['warm_cache_hit'] is True, bench
+            batch_res = call('ce_xef_batch', {
+                'path': temp_xef_abs,
+                'dry_run': True,
+                'steps': [{
+                    'step': 'variables',
+                    'operations': [{'op': 'add', 'name': 'SmokeBatchVar', 'type_name': 'INT'}],
+                }],
+            })
+            assert batch_res.get('dry_run') is True and batch_res.get('written') is False, batch_res
+            assert batch_res.get('validation_ok') is True and len(batch_res.get('changes', [])) == 1, batch_res
+            assert temp_xef.read_text(encoding='utf-8') == SMOKE_XEF
+            render_resp = send('tools/call', {
+                'name': 'ce_screens_render',
+                'arguments': {
+                    'path': temp_xef_abs,
+                    'screen': 'SmokeScreen',
+                    'include_image': True,
+                },
+            })
+            assert not render_resp.get('isError'), render_resp
+            render_meta = render_resp.get('structuredContent')
+            assert render_meta is not None and render_meta.get('screen') == 'SmokeScreen', render_resp
+            image_blocks = [c for c in render_resp.get('content', []) if c.get('type') == 'image']
+            assert len(image_blocks) == 1 and image_blocks[0].get('mimeType') == 'image/png', render_resp
+            png_bytes = base64.b64decode(image_blocks[0]['data'])
+            assert png_bytes.startswith(b'\x89PNG\r\n\x1a\n') and len(png_bytes) > 64
         finally:
             if temp_xef is not None:
                 temp_xef.unlink(missing_ok=True)
-        checks.append('CLI check --format sarif (SARIF 2.1.0) and --bench --json (warm cache hit)')
+        checks.append('CLI check --format sarif, --bench --json, ce_xef_batch (dry_run) and ce_screens_render (PNG)')
         rejected=subprocess.run([str(exe_path),'--ce-version','15.2'],capture_output=True,text=True,encoding='utf-8',timeout=5)
         assert rejected.returncode != 0 and not rejected.stdout and 'unsupported_version' in rejected.stderr
         checks.append('unsupported Control Expert versions fail before serving MCP')
@@ -478,15 +535,16 @@ def main():
                 call('ce_reset')
             except Exception as exc:
                 stderr.append(f'Could not confirm ce_reset: {exc}\n')
-        process.stdin.close()
-        try:
-            process.wait(timeout=args.shutdown_timeout)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f'Shutdown is still pending (PID {process.pid}). The process is not killed: COM may still be running.\n'+''.join(stderr)) from exc
-        stdout_reader.join(timeout=1)
-        stderr_reader.join(timeout=1)
-        if process.returncode:
-            raise RuntimeError(f'Server exit {process.returncode}: ' + ''.join(stderr))
+        wait_secs = min(args.shutdown_timeout, 15) if (failing and not args.live) else args.shutdown_timeout
+        _finish_child(
+            process,
+            stdout_reader,
+            stderr_reader,
+            stderr,
+            'Server',
+            wait_timeout=wait_secs,
+            kill_on_timeout=not args.live,
+        )
     events=[]
     for line in stderr:
         try: events.append(json.loads(line))

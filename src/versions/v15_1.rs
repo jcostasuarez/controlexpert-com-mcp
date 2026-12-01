@@ -12,6 +12,9 @@ pub fn profile() -> Profile {
         minor: 1,
         broker_progid: "PSBroker.PServerBroker.1",
         install_dir: DEFAULT_INSTALL_DIR,
-        catalog_json: include_str!("../../control_expert_api_catalog.json"),
+        catalog_json: include_str!(concat!(
+            env!("OUT_DIR"),
+            "/control_expert_api_catalog.min.json"
+        )),
     }
 }

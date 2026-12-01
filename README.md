@@ -208,9 +208,9 @@ Adding COM/UDE automation support for another Control Expert release requires no
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-cargo build --release
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --release --locked
 .\target\release\controlexpert-com-mcp.exe --doctor
 python scripts/smoke_mcp.py --exe target/release/controlexpert-com-mcp.exe
 python scripts/smoke_mcp.py --exe target/release/controlexpert-com-mcp.exe --live
@@ -220,9 +220,9 @@ python scripts/smoke_mcp.py --exe target/release/controlexpert-com-mcp.exe --liv
 ## Packaging & CI
 
 - **Static CRT**: `.cargo/config.toml` enables `-C target-feature=+crt-static` for `x86_64-pc-windows-msvc`, producing a standalone Windows x64 binary with no external VC++ Redistributable DLLs.
-- **Local release packaging (`scripts/release.ps1`)**: runs `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --all-targets`; safely renames a locked `target\release\controlexpert-com-mcp.exe` to `.old.exe` (with timestamp fallback) if in use by an MCP client; builds `--release`; runs `scripts/smoke_mcp.py`; and produces `dist\controlexpert-com-mcp-<version>-win-x64.zip` + `.sha256`. Supports `-Version`, `-SkipChecks`, `-SkipSmoke`, and `-Python`.
-- **GitHub Actions CI (`.github/workflows/ci.yml`)**: validates formatting, Clippy `-D warnings`, tests, `--release` build, and `scripts/smoke_mcp.py` on `windows-latest`, plus cross-platform `cargo check` & `cargo test` on `ubuntu-latest`.
-- **GitHub Actions Release (`.github/workflows/release.yml`)**: triggered on `v*` tags (and `workflow_dispatch`), runs validation, `--release` build, and smoke tests on `windows-latest`, packages `controlexpert-com-mcp-<tag>-win-x64.zip` + `.sha256` (`exe`, `README.md`, `CHANGELOG.md`, `LICENSE`, `mcp.json`, `codex-mcp.toml`), and publishes GitHub Release assets.
+- **Local release packaging (`scripts/release.ps1`)**: runs `cargo fmt`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked --all-targets`; safely renames a locked `target\release\controlexpert-com-mcp.exe` to `.old.exe` (with timestamp fallback) if in use by an MCP client; builds `--release --locked`; runs `scripts/smoke_mcp.py`; and produces `dist\controlexpert-com-mcp-<version>-win-x64.zip` + `.sha256`. Supports `-Version`, `-SkipChecks`, `-SkipSmoke`, and `-Python`.
+- **GitHub Actions CI (`.github/workflows/ci.yml`)**: SHA-pinned, least-privilege (`contents: read`) workflow validating formatting, Clippy `-D warnings`, tests, `--release --locked` build, and `scripts/smoke_mcp.py` on `windows-latest`, MSRV `1.90.0` compatibility, cross-platform `cargo clippy` & `cargo test` on `ubuntu-latest`, and `cargo-audit` RustSec advisory scanning (for local dependency/license checks, run `cargo audit` or `cargo deny check advisories`).
+- **GitHub Actions Release (`.github/workflows/release.yml`)**: triggered on `v*` tags (and `workflow_dispatch`), verifies tag-vs-`Cargo.toml` version parity, runs validation, `--release --locked` build, and smoke tests on `windows-latest` with read-only permissions, packages `controlexpert-com-mcp-<version>-win-x64.zip` + `.sha256` (`exe`, `README.md`, `CHANGELOG.md`, `LICENSE`, `mcp.json`, `codex-mcp.toml`) via `scripts/release.ps1`, and publishes GitHub Release assets with build provenance attestation in a separate minimal `publish` job.
 
 See [CHANGELOG.md](CHANGELOG.md) for full release notes.
 

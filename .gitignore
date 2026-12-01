@@ -5,3 +5,8 @@
 *.log
 __pycache__/
 *.pyc
+.env*
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

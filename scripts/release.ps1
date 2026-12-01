@@ -118,32 +118,37 @@ Push-Location $repoRoot
 try {
     if ([string]::IsNullOrWhiteSpace($Version)) {
         $Version = Get-CrateVersion -CargoTomlPath (Join-Path $repoRoot 'Cargo.toml')
+    } else {
+        $Version = $Version -replace '^v(?=\d)', ''
     }
 
     Write-Host "Building controlexpert-com-mcp release $Version" -ForegroundColor Green
 
     if (-not $SkipChecks) {
         Invoke-Checked -Command 'cargo' -Arguments @('fmt', '--all', '--', '--check')
-        Invoke-Checked -Command 'cargo' -Arguments @('clippy', '--all-targets', '--', '-D', 'warnings')
-        Invoke-Checked -Command 'cargo' -Arguments @('test', '--all-targets')
+        Invoke-Checked -Command 'cargo' -Arguments @('clippy', '--locked', '--all-targets', '--', '-D', 'warnings')
+        Invoke-Checked -Command 'cargo' -Arguments @('test', '--locked', '--all-targets')
     }
 
-    $exeRelPath = 'target\release\controlexpert-com-mcp.exe'
-    $exeFullPath = Join-Path $repoRoot $exeRelPath
+    $targetRoot = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        Join-Path $repoRoot 'target'
+    } else {
+        $env:CARGO_TARGET_DIR
+    }
+    $exeFullPath = Join-Path $targetRoot 'release\controlexpert-com-mcp.exe'
     Move-LockedBinaryIfNeeded -ExePath $exeFullPath
 
-    Invoke-Checked -Command 'cargo' -Arguments @('build', '--release')
+    Invoke-Checked -Command 'cargo' -Arguments @('build', '--release', '--locked')
 
     if (-not (Test-Path -LiteralPath $exeFullPath -PathType Leaf)) {
         throw "Expected release binary not found after build: $exeFullPath"
     }
 
     if (-not $SkipSmoke) {
-        Invoke-Checked -Command $Python -Arguments @('scripts/smoke_mcp.py', '--exe', 'target/release/controlexpert-com-mcp.exe')
+        Invoke-Checked -Command $Python -Arguments @('scripts/smoke_mcp.py', '--exe', $exeFullPath)
     }
 
-    $packageFiles = @(
-        $exeRelPath,
+    $repoFiles = @(
         'README.md',
         'CHANGELOG.md',
         'LICENSE',
@@ -151,7 +156,7 @@ try {
         'codex-mcp.toml'
     )
 
-    foreach ($file in $packageFiles) {
+    foreach ($file in $repoFiles) {
         $fullPath = Join-Path $repoRoot $file
         if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
             throw "Required release artifact is missing: $file"
@@ -163,7 +168,8 @@ try {
     New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
     try {
-        foreach ($file in $packageFiles) {
+        Copy-Item -LiteralPath $exeFullPath -Destination $stagingDir -Force
+        foreach ($file in $repoFiles) {
             Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $stagingDir -Force
         }
 

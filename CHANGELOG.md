@@ -32,7 +32,7 @@ Major upgrade inspired by [`vijeo-mcp`](https://github.com/jcostasuarez/vijeo-mc
 
 ### Packaging, Static CRT & CI/Release Workflows
 - **Static CRT Windows x64 binary**: configured `.cargo/config.toml` with `-C target-feature=+crt-static` for `x86_64-pc-windows-msvc` so release binaries run without external VC++ Redistributable DLLs.
-- **GitHub Actions CI & Release (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: automated formatting, Clippy `-D warnings`, tests, `--release` build, and `scripts/smoke_mcp.py` on `windows-latest`, cross-platform check/test on `ubuntu-latest`, and `v*` tag release publishing of `controlexpert-com-mcp-<tag>-win-x64.zip` + `.sha256`.
+- **GitHub Actions CI & Release (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: SHA-pinned, least-privilege workflows covering formatting, Clippy `-D warnings`, tests, `--release --locked` build, and `scripts/smoke_mcp.py` on `windows-latest`, MSRV `1.90.0` verification, `cargo-audit` advisory scanning, cross-platform Clippy/test on `ubuntu-latest`, and split `build`/`publish` `v*` tag release publishing of `controlexpert-com-mcp-<version>-win-x64.zip` + `.sha256` with provenance attestation.
 - **Local release helper (`scripts/release.ps1`) & expanded smoke tests (`scripts/smoke_mcp.py`)**: automated check/build/smoke/zip packaging with locked-binary `.old.exe` rotation, plus offline smoke coverage for `full`/`offline`/`compact` profiles, `--doctor --json`, `check --format sarif`, and `--bench --json`.
 
 ## [0.2.0] - 2026-11-04
