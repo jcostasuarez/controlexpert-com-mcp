@@ -189,41 +189,84 @@ impl ExecutionPolicy {
     }
 }
 
-pub fn restriction(op: &Operation) -> Restriction {
-    let project = matches!(
-        op.interface.as_str(),
-        "UnityProServer.IProject" | "UnityProServer.IProject2"
-    );
-    let name = op.name.as_str();
-    match (op.interface.as_str(), name) {
-        _ if is_ui_entry(op) => Restriction::Viewer,
-        _ if project && matches!(name, "Build" | "BuildAll") => Restriction::Build,
-        _ if project && matches!(name, "TransferAllPCtoPLC" | "RestoreDataToPLC") => {
-            Restriction::PlcWrite {
-                simulator_exempt: true,
-            }
+/// Interface family without a trailing version digit (`IProject3` -> `IProject`).
+fn base_interface(interface: &str) -> &str {
+    interface.trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
+/// True for interfaces whose owning application can be verified live as a
+/// simulator target (the runtime check behind `simulator_exempt`). Safety and
+/// DTM interfaces never qualify.
+fn simulator_verifiable(interface: &str) -> bool {
+    matches!(
+        base_interface(interface),
+        "UnityProServer.IProject" | "UnityProServer.IApplication"
+    )
+}
+
+/// Interface-agnostic classification by member name. A future `IProject3.Build`
+/// or `IApplication2.TargetSendCommand` must fail CLOSED, so dangerous verbs
+/// are matched on the member name across ANY interface. Property getters are
+/// reads and never matched, except for password members (secret exposure).
+/// Intentional distinctions: Build != PlcWrite != PlcConnection != Security !=
+/// ProcessTermination; uploads (`TransferAllPLCToPC`, `SaveDataFromPLC`),
+/// `Analyze`, `InfoBuildState` and `TargetConnectionClose` stay unrestricted.
+fn verb_restriction(op: &Operation) -> Restriction {
+    let name = op.name.to_ascii_lowercase();
+    let exempt = simulator_verifiable(&op.interface);
+    // Password members (oracles such as CheckSafetyProjectPassword, setters,
+    // getters) are credential material: gated behind security administration
+    // so they cannot serve as an unrestricted brute-force oracle.
+    if name.contains("password") {
+        return Restriction::SecurityAdmin;
+    }
+    if op.kind != "method" {
+        return Restriction::None;
+    }
+    if name.starts_with("killprocess")
+        || name.starts_with("kill")
+        || name.starts_with("terminate")
+        || name.starts_with("shutdown")
+        || name == "exitpserver"
+    {
+        Restriction::ProcessTermination
+    } else if name.starts_with("build") || name.starts_with("rebuild") {
+        Restriction::Build
+    } else if name.contains("pctoplc")
+        || name.starts_with("download")
+        || (name.starts_with("restore") && name.contains("plc"))
+        || (name.starts_with("target") && name.contains("command"))
+    {
+        Restriction::PlcWrite {
+            simulator_exempt: exempt,
         }
-        ("UnityProServer.IApplication", "TargetSendCommand") => Restriction::PlcWrite {
-            simulator_exempt: true,
-        },
-        ("UnityProServer.IApplication", "TargetConnectionOpen") => Restriction::PlcConnection {
-            simulator_exempt: true,
-        },
-        ("APPLICATIONSAFETYLib.IApplicationSafety", "SafetyTargetConnectionOpen")
-        | ("UnityProServer.IPServerDtm" | "UnityProServer.IPServerDtmRoot", "Connect") => {
-            Restriction::PlcConnection {
-                simulator_exempt: false,
-            }
-        }
-        (
-            "APPLICATIONSAFETYLib.IApplicationSafety",
-            "SwitchToSafetyMode" | "SwitchToMaintenanceMode",
-        ) => Restriction::PlcWrite {
+    } else if name.starts_with("switchto") && name.ends_with("mode") {
+        Restriction::PlcWrite {
             simulator_exempt: false,
-        },
-        ("PSExeLib.IHealthServerGenMulti", "KillProcess")
-        | ("PSExeLib.IPSEActiveConnector", "ExitPServer") => Restriction::ProcessTermination,
-        _ => category_restriction(&op.category),
+        }
+    } else if name.contains("targetconnectionopen") {
+        // Names its target explicitly, so a simulator target needs no unlock.
+        Restriction::PlcConnection {
+            simulator_exempt: exempt,
+        }
+    } else if name.starts_with("connect") || name.starts_with("updatedtmplclink") {
+        Restriction::PlcConnection {
+            simulator_exempt: false,
+        }
+    } else {
+        Restriction::None
+    }
+}
+
+pub fn restriction(op: &Operation) -> Restriction {
+    if is_ui_entry(op) {
+        return Restriction::Viewer;
+    }
+    match (verb_restriction(op), category_restriction(&op.category)) {
+        (Restriction::ProcessTermination, _) => Restriction::ProcessTermination,
+        // A restricted category (private/security) is never loosened by a verb rule.
+        (verb, Restriction::None) => verb,
+        (_, category) => category,
     }
 }
 fn category_restriction(category: &str) -> Restriction {
@@ -469,5 +512,120 @@ mod tests {
                 .check_category("coclass", "UnityProBroker.PServerBroker", "ude")
                 .is_ok()
         );
+    }
+
+    fn synthetic(interface: &str, name: &str, kind: &str) -> Operation {
+        let catalog = catalog();
+        let mut op = catalog
+            .operation("UnityProServer.IVariables.Add:method")
+            .unwrap()
+            .clone();
+        op.interface = interface.into();
+        op.name = name.into();
+        op.kind = kind.into();
+        op.category = "project".into();
+        op.id = format!("{interface}.{name}:{kind}");
+        op
+    }
+
+    #[test]
+    fn future_interface_versions_fail_closed() {
+        let r = |i: &str, n: &str| restriction(&synthetic(i, n, "method"));
+        assert_eq!(r("UnityProServer.IProject3", "Build"), Restriction::Build);
+        assert_eq!(
+            r("UnityProServer.IProject4", "RebuildAll"),
+            Restriction::Build
+        );
+        assert_eq!(
+            r("UnityProServer.IProject4", "TransferPCtoPLC"),
+            Restriction::PlcWrite {
+                simulator_exempt: true
+            }
+        );
+        assert_eq!(
+            r("UnityProServer.IApplication2", "TargetSendCommand"),
+            Restriction::PlcWrite {
+                simulator_exempt: true
+            }
+        );
+        assert_eq!(
+            r("UnityProServer.IApplication2", "TargetConnectionOpen"),
+            Restriction::PlcConnection {
+                simulator_exempt: true
+            }
+        );
+        // Unverifiable interfaces never get the simulator exemption.
+        assert_eq!(
+            r("Some.IFuture", "TransferAllPCtoPLC"),
+            Restriction::PlcWrite {
+                simulator_exempt: false
+            }
+        );
+        assert_eq!(
+            r(
+                "APPLICATIONSAFETYLib.IApplicationSafety2",
+                "SafetyTargetConnectionOpen"
+            ),
+            Restriction::PlcConnection {
+                simulator_exempt: false
+            }
+        );
+        assert_eq!(
+            r("UnityProServer.IPServerDtm2", "UpdateDtmPlcLink"),
+            Restriction::PlcConnection {
+                simulator_exempt: false
+            }
+        );
+        assert_eq!(
+            r("PSExeLib.IHealthServerGenMulti2", "KillProcess"),
+            Restriction::ProcessTermination
+        );
+        // Read-only and upload operations stay available on future interfaces.
+        for name in [
+            "Analyze",
+            "TransferAllPLCToPC",
+            "SaveDataFromPLC",
+            "TargetConnectionClose",
+        ] {
+            assert_eq!(
+                r("UnityProServer.IProject3", name),
+                Restriction::None,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            restriction(&synthetic(
+                "UnityProServer.IProject3",
+                "InfoBuildState",
+                "get"
+            )),
+            Restriction::None
+        );
+    }
+
+    #[test]
+    fn password_members_require_security_admin() {
+        let catalog = catalog();
+        let op = catalog
+            .operation("APPLICATIONSAFETYLib.IApplicationSafety.CheckSafetyProjectPassword:method")
+            .unwrap();
+        assert_eq!(restriction(op), Restriction::SecurityAdmin);
+        assert!(ExecutionPolicy::default().check_static(op).is_err());
+        let unlocked = ExecutionPolicy {
+            allow_security_admin: true,
+            ..Default::default()
+        };
+        assert!(unlocked.check_static(op).is_ok());
+        for kind in ["method", "get", "put"] {
+            let op = synthetic("Any.IFuture", "CheckUserPassword", kind);
+            assert_eq!(restriction(&op), Restriction::SecurityAdmin);
+        }
+    }
+
+    #[test]
+    fn restricted_category_is_not_loosened_by_verb_rules() {
+        let mut op = synthetic("Any.IFuture", "Build", "method");
+        op.category = "private".into();
+        assert_eq!(restriction(&op), Restriction::PrivateApi);
     }
 }
