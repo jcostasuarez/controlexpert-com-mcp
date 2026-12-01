@@ -1,40 +1,30 @@
-//! IEC 61131-3 Structured Text (ST) tokenizer, reference extractor, and static linter.
+//! IEC 61131-3 Structured Text (ST) tokenizer, reference extractor, IL scanner, and static linter.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// IEC 61131-3 / Control Expert reserved keywords (uppercase).
+/// Strict IEC 61131-3 Structured Text reserved keywords (uppercase).
+///
+/// IL-only mnemonics (`LD`, `ST`, `CAL`, `JMP`, `RET`, ...), SFC qualifiers (`D`, `L`, `N`, `P`,
+/// `R`, `S`, ...), standard FB types (`TON`, `TOF`, `CTU`, ...), and common pin/variable names
+/// (`IN`, `Q`, `PT`, `PV`, `CV`, `CLK`, `EN`, `ENO`, `ON`, ...) are intentionally kept separate
+/// so real Control Expert variables and DFB pins are accepted and tracked accurately.
 pub const IEC_KEYWORDS: &[&str] = &[
     "ACTION",
     "AND",
-    "ANDN",
     "ARRAY",
     "AT",
     "BOOL",
     "BY",
     "BYTE",
-    "CAL",
-    "CALC",
-    "CALCN",
     "CASE",
-    "CD",
-    "CDT",
-    "CLK",
-    "CONCAT",
     "CONFIGURATION",
     "CONSTANT",
-    "CTD",
-    "CTU",
-    "CTUD",
-    "CU",
-    "CV",
-    "D",
     "DATE",
     "DATE_AND_TIME",
     "DINT",
     "DO",
-    "DS",
     "DT",
     "DWORD",
     "EBOOL",
@@ -56,9 +46,6 @@ pub const IEC_KEYWORDS: &[&str] = &[
     "END_TYPE",
     "END_VAR",
     "END_WHILE",
-    "EN",
-    "ENO",
-    "EQ",
     "EXIT",
     "F_EDGE",
     "FALSE",
@@ -66,81 +53,35 @@ pub const IEC_KEYWORDS: &[&str] = &[
     "FROM",
     "FUNCTION",
     "FUNCTION_BLOCK",
-    "GE",
-    "GT",
     "IF",
-    "IN",
     "INITIAL_STEP",
     "INT",
-    "JMP",
-    "JMPC",
-    "JMPCN",
-    "L",
-    "LD",
-    "LDN",
-    "LE",
     "LINT",
     "LREAL",
-    "LT",
     "LWORD",
     "MOD",
-    "MOVE",
-    "MUL",
-    "N",
-    "NE",
     "NOT",
     "OF",
-    "ON",
     "OR",
-    "ORN",
-    "P",
-    "P0",
-    "P1",
-    "PRIORITY",
     "PROGRAM",
-    "PT",
-    "PV",
-    "Q",
-    "Q1",
-    "QU",
-    "QD",
-    "R",
-    "R1",
     "R_EDGE",
     "READ_ONLY",
     "READ_WRITE",
     "REAL",
-    "RELEASE",
     "REPEAT",
     "RESOURCE",
-    "RET",
     "RETAIN",
-    "RETC",
-    "RETCN",
     "RETURN",
-    "S",
-    "S1",
-    "SD",
-    "SHL",
-    "SHR",
-    "SINGLE",
     "SINT",
-    "SL",
-    "ST",
     "STEP",
-    "STN",
     "STRING",
     "STRUCT",
-    "SUB",
     "TASK",
     "THEN",
     "TIME",
     "TIME_OF_DAY",
     "TO",
     "TOD",
-    "TOF",
-    "TON",
-    "TP",
     "TRANSITION",
     "TRUE",
     "TYPE",
@@ -163,10 +104,25 @@ pub const IEC_KEYWORDS: &[&str] = &[
     "WORD",
     "WSTRING",
     "XOR",
-    "XORN",
 ];
 
-/// Standard IEC / Control Expert elementary types (uppercase).
+/// IEC 61131-3 Instruction List (IL) mnemonics (uppercase).
+pub const IEC_IL_MNEMONICS: &[&str] = &[
+    "LD", "LDN", "ST", "STN", "S", "R", "AND", "ANDN", "OR", "ORN", "XOR", "XORN", "NOT", "ADD",
+    "SUB", "MUL", "DIV", "MOD", "GT", "GE", "EQ", "NE", "LE", "LT", "JMP", "JMPC", "JMPCN", "CAL",
+    "CALC", "CALCN", "RET", "RETC", "RETCN",
+];
+
+/// IEC 61131-3 Sequential Function Chart (SFC) action qualifiers (uppercase).
+pub const IEC_SFC_QUALIFIERS: &[&str] =
+    &["N", "R", "S", "L", "D", "P", "SD", "DS", "SL", "P0", "P1"];
+
+/// Standard IEC 61131-3 function block type names (uppercase).
+pub const IEC_STANDARD_FB_TYPES: &[&str] = &[
+    "TON", "TOF", "TP", "CTU", "CTD", "CTUD", "R_TRIG", "F_TRIG", "RS", "SR",
+];
+
+/// Standard IEC / Control Expert elementary and standard FB types (uppercase).
 pub const IEC_BUILTIN_TYPES: &[&str] = &[
     "BOOL",
     "EBOOL",
@@ -207,6 +163,54 @@ pub const IEC_BUILTIN_TYPES: &[&str] = &[
     "F_TRIG",
     "RS",
     "SR",
+];
+
+/// Control Expert hardware IODDT type prefixes (uppercase).
+///
+/// Targeted so genuine hardware IODDTs (e.g. `T_ANA_IN_BMX`, `T_DIS_IN_STD`, `T_COM_ETH`,
+/// `T_M_CPT_STD`, `T_GEN_MOD`) are recognized while undeclared user DDTs named `T_*`
+/// (e.g. `T_Missing`, `T_Pump`) are still validated against declared `<DDTSource>` definitions.
+pub const IEC_IODDT_PREFIXES: &[&str] = &[
+    "T_ANA_IN_",
+    "T_ANA_OUT_",
+    "T_ANA_STD_",
+    "T_U_ANA_",
+    "T_M_ANA_",
+    "T_DIS_IN_",
+    "T_DIS_OUT_",
+    "T_U_DIS_",
+    "T_M_DIS_",
+    "T_COUNT_",
+    "T_CPT_",
+    "T_M_CPT_",
+    "T_UNSIGNED_CPT_",
+    "T_SIGNED_CPT_",
+    "T_COM_",
+    "T_M_COM_",
+    "T_GEN_MOD",
+    "T_GEN_COM",
+    "T_GEN_IN",
+    "T_GEN_OUT",
+    "T_AXIS_",
+    "T_M_AXIS_",
+    "T_PTO_",
+    "T_CAM_",
+    "T_ETH_",
+    "T_MODBUS_",
+    "T_CANOPEN_",
+    "T_PROFIBUS_",
+    "T_ASI_",
+    "T_HART_",
+    "T_WEIGH_",
+    "T_ERT_",
+    "T_HSBY_",
+    "T_CRA_",
+    "T_CRP_",
+    "T_NOE_",
+    "T_NOC_",
+    "T_NOM_",
+    "T_BMX_",
+    "T_BME_",
 ];
 
 /// Common built-in IEC / Control Expert functions (uppercase) that shouldn't be flagged as undeclared variables.
@@ -312,6 +316,71 @@ pub const IEC_BUILTIN_FUNCS: &[&str] = &[
     "LEAD_LAG",
 ];
 
+fn is_iec_conv_type(part: &str) -> bool {
+    matches!(
+        part,
+        "BOOL"
+            | "EBOOL"
+            | "BYTE"
+            | "WORD"
+            | "DWORD"
+            | "LWORD"
+            | "SINT"
+            | "USINT"
+            | "INT"
+            | "UINT"
+            | "DINT"
+            | "UDINT"
+            | "LINT"
+            | "ULINT"
+            | "REAL"
+            | "LREAL"
+            | "TIME"
+            | "DATE"
+            | "TOD"
+            | "TIME_OF_DAY"
+            | "DT"
+            | "DATE_AND_TIME"
+            | "STRING"
+            | "WSTRING"
+            | "BIT"
+            | "BCD"
+            | "GRAY"
+            | "ASCII"
+            | "UTF8"
+            | "ARINT"
+            | "ARDINT"
+            | "ARREAL"
+            | "ARWORD"
+            | "ARDWORD"
+            | "ARBOOL"
+            | "AREBOOL"
+            | "ARBYTE"
+    )
+}
+
+/// Returns true if `name` is a known built-in IEC / Control Expert function, including
+/// standard `*_TO_*`, `*_AS_*`, `TO_*`, and `*_BIT` conversion/bit functions.
+pub fn is_builtin_func(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    if IEC_BUILTIN_FUNCS.contains(&up.as_str()) {
+        return true;
+    }
+    if let Some((src, dst)) = up.split_once("_TO_") {
+        return is_iec_conv_type(src) && is_iec_conv_type(dst);
+    }
+    if let Some((src, dst)) = up.split_once("_AS_") {
+        return is_iec_conv_type(src) && is_iec_conv_type(dst);
+    }
+    if let Some(dst) = up.strip_prefix("TO_") {
+        return is_iec_conv_type(dst);
+    }
+    if up.ends_with("_BIT") && up.len() > 4 {
+        return true;
+    }
+    false
+}
+
 pub fn is_iec_keyword(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     IEC_KEYWORDS.contains(&up.as_str())
@@ -325,12 +394,9 @@ pub fn is_valid_iec_identifier(name: &str) -> bool {
     if !(first.is_ascii_alphabetic() || first == '_') {
         return false;
     }
-    if name.ends_with('_') || name.contains("__") {
-        // Control Expert allows leading underscore and single underscores; consecutive `__` is non-IEC.
-        // Still allow single trailing underscore only if strictly needed? Keep strict IEC check:
-        if name.contains("__") {
-            return false;
-        }
+    // Control Expert allows leading/trailing single underscores; consecutive `__` is non-IEC.
+    if name.contains("__") {
+        return false;
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return false;
@@ -338,16 +404,32 @@ pub fn is_valid_iec_identifier(name: &str) -> bool {
     !is_iec_keyword(name)
 }
 
+/// Returns true if `type_name` matches a recognized Control Expert hardware IODDT prefix.
+pub fn is_ioddt_type(type_name: &str) -> bool {
+    let up = type_name.trim().to_ascii_uppercase();
+    IEC_IODDT_PREFIXES.iter().any(|p| up.starts_with(p))
+}
+
 pub fn is_builtin_type(type_name: &str) -> bool {
     let up = type_name.trim().to_ascii_uppercase();
     if IEC_BUILTIN_TYPES.contains(&up.as_str()) {
         return true;
     }
-    if up.starts_with("STRING[") || up.starts_with("ARRAY[") || up.starts_with("ARRAY ") {
-        return true;
+    if let Some(inner) = up
+        .strip_prefix("STRING[")
+        .or_else(|| up.strip_prefix("WSTRING["))
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        let inner = inner.trim();
+        return !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit());
     }
-    // Control Expert hardware IODDT types (e.g. T_ANA_IN_BMX, T_DIS_IN_STD, T_COM_ETH, T_M_CPT_STD, T_GEN_MOD)
-    if up.starts_with("T_") {
+    if up.starts_with("ARRAY[") || up.starts_with("ARRAY ") {
+        if let Some((_, elem)) = up.split_once(" OF ") {
+            return is_builtin_type(elem);
+        }
+        return false;
+    }
+    if is_ioddt_type(&up) {
         return true;
     }
     false
@@ -359,11 +441,12 @@ pub enum TokenKind {
     Number(String),
     StringLit,
     Address(String),
-    Assign, // :=
-    Eq,     // =
-    Ne,     // <>
-    Le,     // <=
-    Ge,     // >=
+    Assign,       // :=
+    OutputAssign, // =>
+    Eq,           // =
+    Ne,           // <>
+    Le,           // <=
+    Ge,           // >=
     Lt,
     Gt,
     LParen,
@@ -398,7 +481,7 @@ pub struct StDiagnostic {
 pub struct StVarUse {
     /// Root identifier name (before `.field` or `[idx]`).
     pub root: String,
-    /// Full dotted access if present (e.g. `Motor1.Run`).
+    /// Full dotted/indexed access if present (e.g. `Motor1.Run` or `Arr[].Field`).
     pub full: String,
     pub line: usize,
     pub is_write: bool,
@@ -478,7 +561,11 @@ pub fn tokenize_st(code: &str) -> (Vec<Token>, Vec<StDiagnostic>) {
             let mut closed = false;
             while i < len {
                 if bytes[i] == b'$' && i + 1 < len {
-                    i += 2;
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    let next_len = code[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + next_len;
                     continue;
                 }
                 if bytes[i] == quote {
@@ -489,7 +576,8 @@ pub fn tokenize_st(code: &str) -> (Vec<Token>, Vec<StDiagnostic>) {
                 if bytes[i] == b'\n' {
                     line += 1;
                 }
-                i += 1;
+                let ch_len = code[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
             }
             if !closed {
                 diags.push(StDiagnostic {
@@ -506,48 +594,99 @@ pub fn tokenize_st(code: &str) -> (Vec<Token>, Vec<StDiagnostic>) {
             });
             continue;
         }
-        // Direct address: %MW100, %I0.1.0, %S6, %M10, %SW50, etc.
+        // Direct address: %MW100, %MW100:10, %MW100:X0, %I0.1.0, %S6, %M10, %SW50, etc.
+        // Never consume `:` when followed by `=` (`%MW100:=5;`).
         if b == b'%' {
             let start = i;
             i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric()
-                    || bytes[i] == b'.'
-                    || bytes[i] == b'_'
-                    || bytes[i] == b':')
-            {
-                i += 1;
+            while i < len {
+                let c = bytes[i];
+                let is_addr_char = c.is_ascii_alphanumeric()
+                    || c == b'.'
+                    || c == b'_'
+                    || (c == b':'
+                        && i + 1 < len
+                        && bytes[i + 1] != b'='
+                        && (bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'_'));
+                if is_addr_char {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
-            let addr = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            let addr = code[start..i].to_owned();
             tokens.push(Token {
                 kind: TokenKind::Address(addr),
                 line,
             });
             continue;
         }
-        // Identifier or typed literal (T#5s, D#2025-01-01, INT#10, 16#FF handled under digits)
+        // Identifier or typed literal (T#5s, D#2025-01-01, INT#10, INT#16#FF, REAL#1.5e-3)
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            // Typed literal like T#1s, TIME#500ms, REAL#1.0, DT#2025-01-01-00:00:00
             if i < len && bytes[i] == b'#' {
+                let prefix_up = code[start..i].to_ascii_uppercase();
+                let is_date_lit = matches!(
+                    prefix_up.as_str(),
+                    "D" | "DATE" | "DT" | "DATE_AND_TIME" | "TOD" | "TIME_OF_DAY"
+                );
+                let is_float_lit = matches!(prefix_up.as_str(), "REAL" | "LREAL");
+                let hash_pos = i;
                 i += 1;
-                while i < len
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || matches!(bytes[i], b'_' | b'.' | b'-' | b':' | b'+'))
-                {
-                    i += 1;
+                let mut seen_radix_hash = false;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'#'
+                        && !seen_radix_hash
+                        && !is_date_lit
+                        && i > hash_pos + 1
+                        && bytes[i - 1].is_ascii_digit()
+                        && i + 1 < len
+                        && bytes[i + 1].is_ascii_alphanumeric()
+                    {
+                        // Typed radix literal like INT#16#FF or BYTE#2#1010_0101
+                        seen_radix_hash = true;
+                        i += 1;
+                        continue;
+                    }
+                    let valid_body = c.is_ascii_alphanumeric()
+                        || c == b'_'
+                        || (c == b'.' && (i + 1 >= len || bytes[i + 1] != b'.'))
+                        || (c == b':'
+                            && is_date_lit
+                            && i + 1 < len
+                            && bytes[i + 1].is_ascii_digit())
+                        || (matches!(c, b'+' | b'-')
+                            && (i == hash_pos + 1
+                                || (is_float_lit
+                                    && !seen_radix_hash
+                                    && i > hash_pos + 1
+                                    && bytes[i - 1].eq_ignore_ascii_case(&b'e')
+                                    && i + 1 < len
+                                    && bytes[i + 1].is_ascii_digit())
+                                || (is_date_lit
+                                    && c == b'-'
+                                    && i > hash_pos + 1
+                                    && bytes[i - 1].is_ascii_digit()
+                                    && i + 1 < len
+                                    && bytes[i + 1].is_ascii_digit())));
+                    if valid_body {
+                        i += 1;
+                    } else {
+                        break;
+                    }
                 }
-                let lit = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+                let lit = code[start..i].to_owned();
                 tokens.push(Token {
                     kind: TokenKind::Number(lit),
                     line,
                 });
                 continue;
             }
-            let ident = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            let ident = code[start..i].to_owned();
             tokens.push(Token {
                 kind: TokenKind::Ident(ident),
                 line,
@@ -557,15 +696,30 @@ pub fn tokenize_st(code: &str) -> (Vec<Token>, Vec<StDiagnostic>) {
         // Numeric literal (including base#hex like 16#FFFF, 2#1010, 1.5e-3)
         if b.is_ascii_digit() {
             let start = i;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric()
-                    || bytes[i] == b'_'
-                    || bytes[i] == b'#'
-                    || (bytes[i] == b'.' && i + 1 < len && bytes[i + 1] != b'.'))
-            {
-                i += 1;
+            let mut seen_hash = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b'#' && !seen_hash {
+                    seen_hash = true;
+                    i += 1;
+                    continue;
+                }
+                let valid_num = c.is_ascii_alphanumeric()
+                    || c == b'_'
+                    || (c == b'.' && (i + 1 >= len || bytes[i + 1] != b'.'))
+                    || (matches!(c, b'+' | b'-')
+                        && !seen_hash
+                        && i > start
+                        && bytes[i - 1].eq_ignore_ascii_case(&b'e')
+                        && i + 1 < len
+                        && bytes[i + 1].is_ascii_digit());
+                if valid_num {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
-            let num = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            let num = code[start..i].to_owned();
             tokens.push(Token {
                 kind: TokenKind::Number(num),
                 line,
@@ -580,7 +734,7 @@ pub fn tokenize_st(code: &str) -> (Vec<Token>, Vec<StDiagnostic>) {
                 (b'<', b'>') => Some(TokenKind::Ne),
                 (b'<', b'=') => Some(TokenKind::Le),
                 (b'>', b'=') => Some(TokenKind::Ge),
-                (b'=', b'>') => Some(TokenKind::Assign),
+                (b'=', b'>') => Some(TokenKind::OutputAssign),
                 _ => None,
             };
             if let Some(kind) = matched {
@@ -589,23 +743,24 @@ pub fn tokenize_st(code: &str) -> (Vec<Token>, Vec<StDiagnostic>) {
                 continue;
             }
         }
-        // Single-char punctuation
-        let kind = match b {
-            b'=' => TokenKind::Eq,
-            b'<' => TokenKind::Lt,
-            b'>' => TokenKind::Gt,
-            b'(' => TokenKind::LParen,
-            b')' => TokenKind::RParen,
-            b'[' => TokenKind::LBracket,
-            b']' => TokenKind::RBracket,
-            b'.' => TokenKind::Dot,
-            b',' => TokenKind::Comma,
-            b';' => TokenKind::Semicolon,
-            b':' => TokenKind::Colon,
-            other => TokenKind::Other(other as char),
+        // Single-char punctuation (UTF-8 safe)
+        let ch = code[i..].chars().next().unwrap();
+        let kind = match ch {
+            '=' => TokenKind::Eq,
+            '<' => TokenKind::Lt,
+            '>' => TokenKind::Gt,
+            '(' => TokenKind::LParen,
+            ')' => TokenKind::RParen,
+            '[' => TokenKind::LBracket,
+            ']' => TokenKind::RBracket,
+            '.' => TokenKind::Dot,
+            ',' => TokenKind::Comma,
+            ';' => TokenKind::Semicolon,
+            ':' => TokenKind::Colon,
+            other => TokenKind::Other(other),
         };
         tokens.push(Token { kind, line });
-        i += 1;
+        i += ch.len_utf8();
     }
 
     (tokens, diags)
@@ -617,10 +772,105 @@ pub fn extract_st_uses(code: &str) -> Vec<StVarUse> {
     extract_uses_from_tokens(&tokens)
 }
 
+/// Consumes a single chained variable/call reference starting at `tokens[start]`
+/// (arbitrary `.field`, `.bit`, and `[...]` suffixes), appends the root `StVarUse`
+/// plus recursive reads inside all `[...]` index expressions, and returns the index
+/// of the first token after the chain.
+fn consume_chain_use(
+    tokens: &[Token],
+    start: usize,
+    force_write: bool,
+    force_call: bool,
+    uses: &mut Vec<StVarUse>,
+) -> usize {
+    let TokenKind::Ident(ident) = &tokens[start].kind else {
+        return start + 1;
+    };
+    let line = tokens[start].line;
+    let root = ident.clone();
+    let mut full = ident.clone();
+    let mut j = start + 1;
+    let mut index_ranges: Vec<(usize, usize)> = Vec::new();
+
+    while j < tokens.len() {
+        match &tokens[j].kind {
+            TokenKind::Dot => {
+                if let Some(Token {
+                    kind: TokenKind::Ident(field),
+                    ..
+                }) = tokens.get(j + 1)
+                {
+                    full.push('.');
+                    full.push_str(field);
+                    j += 2;
+                } else if let Some(Token {
+                    kind: TokenKind::Number(bit),
+                    ..
+                }) = tokens.get(j + 1)
+                {
+                    full.push('.');
+                    full.push_str(bit);
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            TokenKind::LBracket => {
+                let inner_start = j + 1;
+                let mut depth = 1usize;
+                let mut k = j + 1;
+                while k < tokens.len() && depth > 0 {
+                    match tokens[k].kind {
+                        TokenKind::LBracket => depth += 1,
+                        TokenKind::RBracket => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        k += 1;
+                    }
+                }
+                index_ranges.push((inner_start, k));
+                full.push_str("[]");
+                j = if k < tokens.len() { k + 1 } else { k };
+            }
+            _ => break,
+        }
+    }
+
+    let preceded_by_output_assign =
+        start > 0 && matches!(tokens[start - 1].kind, TokenKind::OutputAssign);
+    let is_call = force_call || matches!(tokens.get(j).map(|t| &t.kind), Some(TokenKind::LParen));
+    let is_write = !is_call
+        && (force_write
+            || preceded_by_output_assign
+            || matches!(tokens.get(j).map(|t| &t.kind), Some(TokenKind::Assign)));
+
+    uses.push(StVarUse {
+        root,
+        full,
+        line,
+        is_write,
+        is_call,
+    });
+
+    for (inner_start, inner_end) in index_ranges {
+        if inner_start < inner_end {
+            extract_uses_into(&tokens[inner_start..inner_end], 0, uses);
+        }
+    }
+
+    j
+}
+
 fn extract_uses_from_tokens(tokens: &[Token]) -> Vec<StVarUse> {
     let mut uses = Vec::new();
+    extract_uses_into(tokens, 0, &mut uses);
+    uses
+}
+
+fn extract_uses_into(tokens: &[Token], initial_paren_depth: usize, uses: &mut Vec<StVarUse>) {
     let mut i = 0usize;
-    let mut paren_depth = 0usize;
+    let mut paren_depth = initial_paren_depth;
 
     while i < tokens.len() {
         match &tokens[i].kind {
@@ -633,99 +883,165 @@ fn extract_uses_from_tokens(tokens: &[Token]) -> Vec<StVarUse> {
                 i += 1;
             }
             TokenKind::Ident(ident) => {
+                // Never emit a member name preceded by `.` as a standalone top-level variable.
+                if i > 0 && matches!(tokens[i - 1].kind, TokenKind::Dot) {
+                    i += 1;
+                    continue;
+                }
                 let up = ident.to_ascii_uppercase();
                 if IEC_KEYWORDS.contains(&up.as_str()) {
                     i += 1;
                     continue;
                 }
-                // Named formal parameter inside a call: `FB(IN := x, PT := T#1s)` -> skip formal param `IN`
-                if paren_depth > 0
-                    && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Assign))
-                    && matches!(
-                        i.checked_sub(1)
-                            .and_then(|p| tokens.get(p))
-                            .map(|t| &t.kind),
-                        Some(TokenKind::LParen | TokenKind::Comma)
-                    )
-                {
-                    i += 1;
-                    continue;
-                }
-
-                let line = tokens[i].line;
-                let root = ident.clone();
-                let mut full = ident.clone();
-                let mut j = i + 1;
-                // Consume `.field` and `[...]` chain
-                while j < tokens.len() {
-                    match &tokens[j].kind {
-                        TokenKind::Dot => {
-                            if let Some(Token {
-                                kind: TokenKind::Ident(field),
-                                ..
-                            }) = tokens.get(j + 1)
-                            {
-                                full.push('.');
-                                full.push_str(field);
-                                j += 2;
-                            } else if let Some(Token {
-                                kind: TokenKind::Number(bit),
-                                ..
-                            }) = tokens.get(j + 1)
-                            {
-                                full.push('.');
-                                full.push_str(bit);
-                                j += 2;
-                            } else {
-                                break;
-                            }
-                        }
-                        TokenKind::LBracket => {
-                            // Skip balanced [...] so inner index variables ARE scanned too:
-                            // stop full-chain scan here and let loop scan inside brackets!
-                            break;
-                        }
-                        _ => break,
+                // Named formal parameter inside a call:
+                // - Input/InOut binding: `FB(IN := x, PT := T#1s)` -> skip formal param `IN`/`PT`
+                // - Output binding: `FB(Q => OutVar)` or `FB(NOT Q => OutVar)` -> skip formal param `Q`
+                if paren_depth > 0 {
+                    let next_kind = tokens.get(i + 1).map(|t| &t.kind);
+                    if matches!(next_kind, Some(TokenKind::OutputAssign)) {
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(next_kind, Some(TokenKind::Assign))
+                        && matches!(
+                            i.checked_sub(1)
+                                .and_then(|p| tokens.get(p))
+                                .map(|t| &t.kind),
+                            None | Some(TokenKind::LParen | TokenKind::Comma)
+                        )
+                    {
+                        i += 1;
+                        continue;
                     }
                 }
-                // Check if followed by `:=` (directly or after `[...]`)
-                let mut after = j;
-                if matches!(
-                    tokens.get(after).map(|t| &t.kind),
-                    Some(TokenKind::LBracket)
-                ) {
-                    let mut depth = 0usize;
-                    while after < tokens.len() {
-                        match tokens[after].kind {
-                            TokenKind::LBracket => depth += 1,
-                            TokenKind::RBracket => {
-                                depth = depth.saturating_sub(1);
-                                if depth == 0 {
-                                    after += 1;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        after += 1;
-                    }
-                }
-                let is_call = matches!(tokens.get(j).map(|t| &t.kind), Some(TokenKind::LParen));
-                let is_write = !is_call
-                    && matches!(tokens.get(after).map(|t| &t.kind), Some(TokenKind::Assign));
 
-                uses.push(StVarUse {
-                    root,
-                    full,
-                    line,
-                    is_write,
-                    is_call,
-                });
-                i = j;
+                i = consume_chain_use(tokens, i, false, false, uses);
             }
             _ => i += 1,
         }
     }
+}
+
+/// Extracts variable and function-block references from an IEC 61131-3 Instruction List (IL) body.
+///
+/// Recognizes `ST`/`STN`/`S`/`R` stores as writes, skips jump labels (`Label:` and `JMP`/`JMPC`/`JMPCN`
+/// targets), handles `CAL`/`CALC`/`CALCN` FB calls with named parameter lists (`IN := x, Q => y`),
+/// and treats load/logic/arithmetic operands as reads.
+pub fn extract_il_uses(code: &str) -> Vec<StVarUse> {
+    let (tokens, _) = tokenize_st(code);
+    let mut uses = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let cur_line = tokens[idx].line;
+        let line_start = idx;
+        while idx < tokens.len() && tokens[idx].line == cur_line {
+            idx += 1;
+        }
+        let line_end = idx;
+        let mut pos = line_start;
+
+        // Optional leading jump label: `LabelName:` (never `:=`, which is TokenKind::Assign)
+        if pos + 1 < line_end
+            && matches!(tokens[pos].kind, TokenKind::Ident(_))
+            && matches!(tokens[pos + 1].kind, TokenKind::Colon)
+        {
+            pos += 2;
+        }
+
+        if pos >= line_end {
+            continue;
+        }
+
+        // Closing paren for deferred IL expression modifier, e.g. `)` on its own line
+        if matches!(tokens[pos].kind, TokenKind::RParen) {
+            continue;
+        }
+
+        let TokenKind::Ident(op) = &tokens[pos].kind else {
+            continue;
+        };
+        let op_up = op.to_ascii_uppercase();
+        pos += 1;
+
+        match op_up.as_str() {
+            // Jump targets are labels, not variables.
+            "JMP" | "JMPC" | "JMPCN" => {}
+            // Return instructions take no variable operand.
+            "RET" | "RETC" | "RETCN" => {}
+            // Store / Set / Reset instructions write to their target operand.
+            "ST" | "STN" | "S" | "R" => {
+                if pos < line_end && matches!(tokens[pos].kind, TokenKind::Ident(_)) {
+                    let up = match &tokens[pos].kind {
+                        TokenKind::Ident(s) => s.to_ascii_uppercase(),
+                        _ => unreachable!(),
+                    };
+                    if !IEC_KEYWORDS.contains(&up.as_str()) {
+                        consume_chain_use(&tokens[..line_end], pos, true, false, &mut uses);
+                    }
+                }
+            }
+            // Function block calls: `CAL MyFB` or `CAL MyFB(IN := x, Q => y)` (possibly multi-line).
+            "CAL" | "CALC" | "CALCN" => {
+                if pos < line_end && matches!(tokens[pos].kind, TokenKind::Ident(_)) {
+                    let after_inst =
+                        consume_chain_use(&tokens[..line_end], pos, false, true, &mut uses);
+                    if after_inst < tokens.len()
+                        && matches!(tokens[after_inst].kind, TokenKind::LParen)
+                    {
+                        let mut depth = 1usize;
+                        let mut k = after_inst + 1;
+                        while k < tokens.len() && depth > 0 {
+                            match tokens[k].kind {
+                                TokenKind::LParen => depth += 1,
+                                TokenKind::RParen => depth -= 1,
+                                _ => {}
+                            }
+                            if depth > 0 {
+                                k += 1;
+                            }
+                        }
+                        if after_inst + 1 < k {
+                            extract_uses_into(&tokens[after_inst + 1..k], 1, &mut uses);
+                        }
+                        let after_paren = if k < tokens.len() { k + 1 } else { k };
+                        if after_paren > idx {
+                            idx = after_paren;
+                        }
+                    }
+                }
+            }
+            // Standard IL load/logic/arithmetic/compare mnemonics or built-in functions.
+            other if IEC_IL_MNEMONICS.contains(&other) || is_builtin_func(other) => {
+                // Skip optional `(` in deferred modifier syntax like `AND( B` or `ADD( x`
+                if pos < line_end && matches!(tokens[pos].kind, TokenKind::LParen) {
+                    pos += 1;
+                }
+                if pos < line_end {
+                    extract_uses_into(&tokens[pos..line_end], 0, &mut uses);
+                }
+            }
+            // Non-standard IL operator (e.g. library EFB/DFB call in IL): record as call, scan operands.
+            _ => {
+                if !IEC_KEYWORDS.contains(&op_up.as_str()) {
+                    uses.push(StVarUse {
+                        root: op.clone(),
+                        full: op.clone(),
+                        line: tokens[pos - 1].line,
+                        is_write: false,
+                        is_call: true,
+                    });
+                }
+                if pos < line_end && matches!(tokens[pos].kind, TokenKind::LParen) {
+                    pos += 1;
+                }
+                if pos < line_end {
+                    extract_uses_into(&tokens[pos..line_end], 0, &mut uses);
+                }
+            }
+        }
+    }
+
     uses
 }
 
@@ -749,7 +1065,8 @@ pub fn lint_st(
     let mut parens: Vec<usize> = Vec::new();
     let mut brackets: Vec<usize> = Vec::new();
 
-    for tok in &tokens {
+    for (idx, tok) in tokens.iter().enumerate() {
+        let preceded_by_dot = idx > 0 && matches!(tokens[idx - 1].kind, TokenKind::Dot);
         match &tok.kind {
             TokenKind::LParen => parens.push(tok.line),
             TokenKind::RParen => {
@@ -775,7 +1092,7 @@ pub fn lint_st(
                     });
                 }
             }
-            TokenKind::Ident(id) => {
+            TokenKind::Ident(id) if !preceded_by_dot => {
                 let up = id.to_ascii_uppercase();
                 match up.as_str() {
                     "IF" => blocks.push(("IF", tok.line)),
@@ -846,26 +1163,25 @@ pub fn lint_st(
         }
         if let Some(decl) = declared_upper
             && !decl.contains(&up)
-            && !(u.is_call && IEC_BUILTIN_FUNCS.contains(&up.as_str()))
-            && !IEC_BUILTIN_FUNCS.contains(&up.as_str())
+            && !(u.is_call && is_builtin_func(&up))
             && reported_undeclared.insert(up)
         {
             diags.push(StDiagnostic {
-                    code: "CE2005".into(),
-                    severity: if u.is_call { "warning" } else { "error" }.into(),
-                    line: u.line,
-                    message: if u.is_call {
-                        format!(
-                            "Call to `{}` is not a declared DFB or standard IEC function (may be a library EFB)",
-                            u.root
-                        )
-                    } else {
-                        format!("Undeclared variable `{}`", u.root)
-                    },
-                    hint: Some(
-                        "Declare the variable in the data dictionary or check spelling.".into(),
-                    ),
-                });
+                code: "CE2005".into(),
+                severity: if u.is_call { "warning" } else { "error" }.into(),
+                line: u.line,
+                message: if u.is_call {
+                    format!(
+                        "Call to `{}` is not a declared DFB or standard IEC function (may be a library EFB)",
+                        u.root
+                    )
+                } else {
+                    format!("Undeclared variable `{}`", u.root)
+                },
+                hint: Some(
+                    "Declare the variable in the data dictionary or check spelling.".into(),
+                ),
+            });
         }
     }
 

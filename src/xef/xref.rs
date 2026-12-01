@@ -1,7 +1,7 @@
 //! Project-wide cross-reference engine, unused audit, and rename impact preview for Control Expert exchange files.
 
 use super::model::{ProjectDoc, SectionBody};
-use super::st_lint::{IEC_BUILTIN_FUNCS, extract_st_uses, is_valid_iec_identifier};
+use super::st_lint::{extract_il_uses, extract_st_uses, is_builtin_func, is_valid_iec_identifier};
 use crate::suggest::suggest_similar;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ReferenceSite {
-    /// `section`, `dfb`, `anim_table`, `screen`
+    /// `section`, `dfb`, `anim_table`, `screen`, `task`
     pub container_kind: String,
     pub container: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,7 +78,7 @@ pub struct RenamePreview {
     pub warnings: Vec<String>,
 }
 
-/// Computes full cross-references across all sections, DFB bodies, animation tables, and screens.
+/// Computes full cross-references across all sections, DFB bodies, animation tables, screens, and task activation conditions.
 pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
     let mut var_lookup: HashMap<String, usize> = HashMap::new();
     let mut var_names: Vec<String> = Vec::with_capacity(doc.variables.len());
@@ -96,16 +96,19 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
         .iter()
         .map(|s| s.name.to_ascii_uppercase())
         .collect();
+    let mut sfc_step_names: HashSet<String> = HashSet::new();
+    for sec in &doc.sections {
+        collect_sfc_steps(&sec.body, &mut sfc_step_names);
+    }
 
     let mut sites_by_var: BTreeMap<usize, Vec<ReferenceSite>> = BTreeMap::new();
     let mut broken: Vec<BrokenRef> = Vec::new();
 
-    let mut record = |raw_name: &str,
+    let mut record = |root: &str,
                       site: ReferenceSite,
                       is_call: bool,
                       local_scope: Option<&HashSet<String>>| {
-        let root = extract_root_ident(raw_name);
-        if root.is_empty() || root.starts_with('%') || is_literal_token(root) {
+        if root.is_empty() || root.starts_with('%') {
             return;
         }
         let up = root.to_ascii_uppercase();
@@ -116,10 +119,10 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
             sites_by_var.entry(idx).or_default().push(site);
             return;
         }
-        if dfb_names.contains(&up) || section_names.contains(&up) {
+        if dfb_names.contains(&up) || section_names.contains(&up) || sfc_step_names.contains(&up) {
             return;
         }
-        if is_call || IEC_BUILTIN_FUNCS.contains(&up.as_str()) {
+        if is_call || is_builtin_func(&up) {
             return;
         }
         broken.push(BrokenRef {
@@ -133,6 +136,7 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
     for sec in &doc.sections {
         scan_section_body(
             &sec.body,
+            None,
             "section",
             &sec.name,
             sec.task.as_deref(),
@@ -142,7 +146,8 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
         );
     }
 
-    // 2. DFB internal bodies (excluding the DFB's own pins/locals from global broken check)
+    // 2. DFB internal bodies (excluding the DFB's own pins/locals from global lookup,
+    //    while allowing VAR_EXTERNAL variables to resolve against global variables).
     for dfb in &doc.dfbs {
         let mut locals: HashSet<String> = HashSet::new();
         locals.insert(dfb.name.to_ascii_uppercase());
@@ -153,14 +158,37 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
             .chain(&dfb.outputs)
             .chain(&dfb.public_vars)
             .chain(&dfb.private_vars)
-            .chain(&dfb.external_vars)
         {
             locals.insert(v.name.to_ascii_uppercase());
         }
         for sub in &dfb.sections {
+            collect_sfc_steps(&sub.body, &mut locals);
+        }
+
+        if dfb.encrypted {
+            for ext in &dfb.external_vars {
+                record(
+                    &ext.name,
+                    ReferenceSite {
+                        container_kind: "dfb".into(),
+                        container: dfb.name.clone(),
+                        task: None,
+                        language: None,
+                        role: "read".into(),
+                        line: None,
+                        detail: Some("VAR_EXTERNAL (encrypted DFB)".into()),
+                    },
+                    false,
+                    Some(&locals),
+                );
+            }
+        }
+
+        for sub in &dfb.sections {
             let label = format!("{}.{}", dfb.name, sub.name);
             scan_section_body(
                 &sub.body,
+                sub.source.as_deref(),
                 "dfb",
                 &label,
                 None,
@@ -174,20 +202,25 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
     // 3. Animation tables
     for tbl in &doc.animation_tables {
         for elem in &tbl.elements {
-            record(
-                &elem.name,
-                ReferenceSite {
-                    container_kind: "anim_table".into(),
-                    container: tbl.name.clone(),
-                    task: None,
-                    language: None,
-                    role: "anim_table".into(),
-                    line: None,
-                    detail: elem.display_base.clone(),
-                },
-                false,
-                None,
-            );
+            for u in extract_st_uses(&elem.name) {
+                record(
+                    &u.root,
+                    ReferenceSite {
+                        container_kind: "anim_table".into(),
+                        container: tbl.name.clone(),
+                        task: None,
+                        language: None,
+                        role: "anim_table".into(),
+                        line: None,
+                        detail: elem
+                            .display_base
+                            .clone()
+                            .or_else(|| (u.full != u.root).then_some(u.full)),
+                    },
+                    u.is_call,
+                    None,
+                );
+            }
         }
     }
 
@@ -195,25 +228,54 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
     for scr in &doc.screens {
         for obj in &scr.objects {
             for link in &obj.links {
-                let role = if link.role == "varPilot" {
-                    "screen_pilot"
-                } else {
-                    "screen_anim"
-                };
-                record(
-                    &link.name,
-                    ReferenceSite {
-                        container_kind: "screen".into(),
-                        container: scr.name.clone(),
-                        task: None,
-                        language: None,
-                        role: role.into(),
-                        line: None,
-                        detail: Some(format!("object#{} ({})", obj.index, obj.kind)),
-                    },
-                    false,
-                    None,
-                );
+                let is_pilot = link.role == "varPilot";
+                for (use_idx, u) in extract_st_uses(&link.name).into_iter().enumerate() {
+                    let role = if is_pilot && use_idx == 0 {
+                        "screen_pilot"
+                    } else {
+                        "screen_anim"
+                    };
+                    record(
+                        &u.root,
+                        ReferenceSite {
+                            container_kind: "screen".into(),
+                            container: scr.name.clone(),
+                            task: None,
+                            language: None,
+                            role: role.into(),
+                            line: None,
+                            detail: Some(format!("object#{} ({})", obj.index, obj.kind)),
+                        },
+                        u.is_call,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Task section activation conditions
+    for task in &doc.tasks {
+        for sref in &task.sections {
+            if let Some(cond) = &sref.activation_condition
+                && !cond.trim().is_empty()
+            {
+                for u in extract_st_uses(cond) {
+                    record(
+                        &u.root,
+                        ReferenceSite {
+                            container_kind: "task".into(),
+                            container: format!("{}/{}", task.name, sref.name),
+                            task: Some(task.name.clone()),
+                            language: None,
+                            role: if u.is_call { "call" } else { "read" }.into(),
+                            line: None,
+                            detail: Some(format!("activationCondition: {cond}")),
+                        },
+                        u.is_call,
+                        None,
+                    );
+                }
             }
         }
     }
@@ -252,8 +314,19 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
     }
 }
 
+fn collect_sfc_steps(body: &SectionBody, out: &mut HashSet<String>) {
+    for step in &body.sfc_steps {
+        out.insert(step.to_ascii_uppercase());
+    }
+    for part in &body.sfc_parts {
+        collect_sfc_steps(&part.body, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_section_body<F>(
     body: &SectionBody,
+    fallback_text: Option<&str>,
     container_kind: &str,
     container: &str,
     task: Option<&str>,
@@ -263,8 +336,13 @@ fn scan_section_body<F>(
 ) where
     F: FnMut(&str, ReferenceSite, bool, Option<&HashSet<String>>),
 {
-    if let Some(text) = &body.text {
-        for u in extract_st_uses(text) {
+    if let Some(text) = body.text.as_deref().or(fallback_text) {
+        let uses = if language.eq_ignore_ascii_case("IL") {
+            extract_il_uses(text)
+        } else {
+            extract_st_uses(text)
+        };
+        for u in uses {
             let role = if u.is_call {
                 "call"
             } else if u.is_write {
@@ -291,76 +369,99 @@ fn scan_section_body<F>(
 
     for blk in &body.fbd_blocks {
         if let Some(inst) = &blk.instance_name {
-            record(
-                inst,
-                ReferenceSite {
-                    container_kind: container_kind.into(),
-                    container: container.into(),
-                    task: task.map(str::to_owned),
-                    language: Some(language.into()),
-                    role: "call".into(),
-                    line: None,
-                    detail: Some(format!("FFB {}", blk.type_name)),
-                },
-                true,
-                locals,
-            );
-        }
-        for pin in &blk.inputs {
-            if let Some(eff) = &pin.effective {
+            for (use_idx, u) in extract_st_uses(inst).into_iter().enumerate() {
+                let is_inst = use_idx == 0;
                 record(
-                    eff,
+                    &u.root,
                     ReferenceSite {
                         container_kind: container_kind.into(),
                         container: container.into(),
                         task: task.map(str::to_owned),
                         language: Some(language.into()),
-                        role: "read".into(),
+                        role: if is_inst { "call" } else { "read" }.into(),
                         line: None,
-                        detail: Some(format!("{}.{}", blk.type_name, pin.formal)),
+                        detail: Some(format!("FFB {}", blk.type_name)),
                     },
-                    false,
+                    is_inst || u.is_call,
                     locals,
                 );
             }
         }
+        for pin in &blk.inputs {
+            if let Some(eff) = &pin.effective {
+                for u in extract_st_uses(eff) {
+                    record(
+                        &u.root,
+                        ReferenceSite {
+                            container_kind: container_kind.into(),
+                            container: container.into(),
+                            task: task.map(str::to_owned),
+                            language: Some(language.into()),
+                            role: if u.is_call { "call" } else { "read" }.into(),
+                            line: None,
+                            detail: Some(format!("{}.{}", blk.type_name, pin.formal)),
+                        },
+                        u.is_call,
+                        locals,
+                    );
+                }
+            }
+        }
         for pin in &blk.outputs {
             if let Some(eff) = &pin.effective {
-                record(
-                    eff,
-                    ReferenceSite {
-                        container_kind: container_kind.into(),
-                        container: container.into(),
-                        task: task.map(str::to_owned),
-                        language: Some(language.into()),
-                        role: "write".into(),
-                        line: None,
-                        detail: Some(format!("{}.{}", blk.type_name, pin.formal)),
-                    },
-                    false,
-                    locals,
-                );
+                for (use_idx, u) in extract_st_uses(eff).into_iter().enumerate() {
+                    let role = if u.is_call {
+                        "call"
+                    } else if use_idx == 0 || u.is_write {
+                        "write"
+                    } else {
+                        "read"
+                    };
+                    record(
+                        &u.root,
+                        ReferenceSite {
+                            container_kind: container_kind.into(),
+                            container: container.into(),
+                            task: task.map(str::to_owned),
+                            language: Some(language.into()),
+                            role: role.into(),
+                            line: None,
+                            detail: Some(format!("{}.{}", blk.type_name, pin.formal)),
+                        },
+                        u.is_call,
+                        locals,
+                    );
+                }
             }
         }
     }
 
     for ld in &body.ld_elements {
         if let Some(var) = &ld.variable {
-            let role = if ld.kind == "coil" { "write" } else { "read" };
-            record(
-                var,
-                ReferenceSite {
-                    container_kind: container_kind.into(),
-                    container: container.into(),
-                    task: task.map(str::to_owned),
-                    language: Some(language.into()),
-                    role: role.into(),
-                    line: None,
-                    detail: Some(ld.subkind.clone()),
-                },
-                false,
-                locals,
-            );
+            let is_coil = ld.kind == "coil";
+            for (use_idx, u) in extract_st_uses(var).into_iter().enumerate() {
+                let role = if u.is_call {
+                    "call"
+                } else if (is_coil && use_idx == 0) || u.is_write {
+                    "write"
+                } else {
+                    "read"
+                };
+                record(
+                    &u.root,
+                    ReferenceSite {
+                        container_kind: container_kind.into(),
+                        container: container.into(),
+                        task: task.map(str::to_owned),
+                        language: Some(language.into()),
+                        role: role.into(),
+                        line: None,
+                        detail: Some(ld.subkind.clone()),
+                    },
+                    u.is_call,
+                    locals,
+                );
+            }
         }
         if let Some(expr) = &ld.expression {
             for u in extract_st_uses(expr) {
@@ -371,7 +472,14 @@ fn scan_section_body<F>(
                         container: container.into(),
                         task: task.map(str::to_owned),
                         language: Some(language.into()),
-                        role: if u.is_write { "write" } else { "read" }.into(),
+                        role: if u.is_call {
+                            "call"
+                        } else if u.is_write {
+                            "write"
+                        } else {
+                            "read"
+                        }
+                        .into(),
                         line: Some(u.line),
                         detail: Some(ld.kind.clone()),
                     },
@@ -384,15 +492,34 @@ fn scan_section_body<F>(
 
     for part in &body.sfc_parts {
         let sub_container = format!("{container}/{}[{}]", part.kind, part.name);
+        let owned_locals;
+        let part_locals = if part.kind == "transition" && !part.name.is_empty() {
+            let mut extended = locals.cloned().unwrap_or_default();
+            extended.insert(part.name.to_ascii_uppercase());
+            owned_locals = extended;
+            Some(&owned_locals)
+        } else {
+            locals
+        };
         scan_section_body(
             &part.body,
+            part.source.as_deref(),
             container_kind,
             &sub_container,
             task,
             &part.language,
-            locals,
+            part_locals,
             record,
         );
+    }
+}
+
+fn collect_used_types_from_body(body: &SectionBody, used_types: &mut HashSet<String>) {
+    for blk in &body.fbd_blocks {
+        used_types.insert(blk.type_name.to_ascii_uppercase());
+    }
+    for part in &body.sfc_parts {
+        collect_used_types_from_body(&part.body, used_types);
     }
 }
 
@@ -403,11 +530,12 @@ pub fn unused_audit(doc: &ProjectDoc) -> UnusedAuditReport {
     // Collect all referenced type names across variables, DDT fields, and DFB parameters/locals
     let mut used_types: HashSet<String> = HashSet::new();
     let mut add_type = |t: &str| {
-        let up = t.trim().to_ascii_uppercase();
-        used_types.insert(up.clone());
-        // Extract element type from `ARRAY[0..9] OF MyDDT`
-        if let Some(idx) = up.find(" OF ") {
-            used_types.insert(up[idx + 4..].trim().to_owned());
+        let mut cur = t.trim().to_ascii_uppercase();
+        used_types.insert(cur.clone());
+        // Recursively extract element types from `ARRAY[0..9] OF ... OF MyDDT`
+        while let Some((_, elem)) = cur.split_once(" OF ") {
+            cur = elem.trim().to_owned();
+            used_types.insert(cur.clone());
         }
     };
     for v in &doc.variables {
@@ -434,10 +562,13 @@ pub fn unused_audit(doc: &ProjectDoc) -> UnusedAuditReport {
             add_type(&v.type_name);
         }
     }
-    // Also count FBD blocks calling DFB types
+    // Also count FBD blocks calling DFB types across top-level sections, nested SFC parts, and DFB sections
     for sec in &doc.sections {
-        for blk in &sec.body.fbd_blocks {
-            used_types.insert(blk.type_name.to_ascii_uppercase());
+        collect_used_types_from_body(&sec.body, &mut used_types);
+    }
+    for dfb in &doc.dfbs {
+        for sub in &dfb.sections {
+            collect_used_types_from_body(&sub.body, &mut used_types);
         }
     }
 
@@ -544,26 +675,4 @@ pub fn rename_preview(doc: &ProjectDoc, old_name: &str, new_name: &str) -> Renam
         sites,
         warnings,
     }
-}
-
-pub(crate) fn extract_root_ident(expr: &str) -> &str {
-    let trimmed = expr.trim();
-    if trimmed.starts_with('%') {
-        return trimmed;
-    }
-    let end = trimmed
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(trimmed.len());
-    &trimmed[..end]
-}
-
-fn is_literal_token(tok: &str) -> bool {
-    let up = tok.to_ascii_uppercase();
-    if matches!(
-        up.as_str(),
-        "TRUE" | "FALSE" | "T" | "TIME" | "D" | "DATE" | "DT" | "TOD"
-    ) {
-        return true;
-    }
-    tok.bytes().next().is_some_and(|b| b.is_ascii_digit())
 }

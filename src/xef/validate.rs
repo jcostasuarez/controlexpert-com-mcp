@@ -1,13 +1,13 @@
 //! Fast offline pre-build static validator for Control Expert `.XEF`/`.ZEF`/`.XSY`/`.XFM` files,
 //! with topological address overlap detection, ST lint integration, validation diff, and SARIF 2.1.0 output.
 
-use super::model::ProjectDoc;
+use super::model::{DdtDef, ProjectDoc, SectionBody, SfcPart};
 use super::st_lint::{is_builtin_type, is_valid_iec_identifier, lint_st};
 use super::xref::build_cross_references;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -59,6 +59,7 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
 
     // Known declared types (DDTs + DFBs)
     let mut declared_types: HashSet<String> = HashSet::new();
+    let mut ddt_map: HashMap<String, &DdtDef> = HashMap::new();
     let mut ddt_seen: HashMap<String, String> = HashMap::new();
     for ddt in &doc.ddts {
         let up = ddt.name.to_ascii_uppercase();
@@ -88,6 +89,8 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                     "IEC 61131-3 names are case-insensitive; rename one of the DDTs.".into(),
                 ),
             });
+        } else {
+            ddt_map.insert(up.clone(), ddt);
         }
         declared_types.insert(up);
     }
@@ -121,15 +124,84 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
         declared_types.insert(up);
     }
 
+    // Validate DDT field types and array element types
+    for ddt in &doc.ddts {
+        if let Some(arr) = &ddt.array_def
+            && !arr.trim().is_empty()
+            && !is_known_type(arr, &declared_types)
+        {
+            diags.push(ValidationDiagnostic {
+                code: "CE1020".into(),
+                severity: "warning".into(),
+                category: "types".into(),
+                location: format!("DDT:{}", ddt.name),
+                message: format!(
+                    "DDT `{}` uses array type `{arr}` whose element type is not declared in this file",
+                    ddt.name
+                ),
+                hint: Some(
+                    "Verify that the element DDT or library type exists in the target libset."
+                        .into(),
+                ),
+            });
+        }
+        for f in &ddt.fields {
+            if !f.type_name.is_empty() && !is_known_type(&f.type_name, &declared_types) {
+                diags.push(ValidationDiagnostic {
+                    code: "CE1020".into(),
+                    severity: "warning".into(),
+                    category: "types".into(),
+                    location: format!("DDT:{}.{}", ddt.name, f.name),
+                    message: format!(
+                        "DDT field `{}.{}` uses type `{}` which is not declared in this file",
+                        ddt.name, f.name, f.type_name
+                    ),
+                    hint: Some(
+                        "Verify that the DDT or library type exists in the target libset.".into(),
+                    ),
+                });
+            }
+        }
+    }
+
+    // Validate DFB parameter & local variable types
+    for dfb in &doc.dfbs {
+        for v in dfb
+            .inputs
+            .iter()
+            .chain(&dfb.inouts)
+            .chain(&dfb.outputs)
+            .chain(&dfb.public_vars)
+            .chain(&dfb.private_vars)
+            .chain(&dfb.external_vars)
+        {
+            if !v.type_name.is_empty() && !is_known_type(&v.type_name, &declared_types) {
+                diags.push(ValidationDiagnostic {
+                    code: "CE1020".into(),
+                    severity: "warning".into(),
+                    category: "types".into(),
+                    location: format!("DFB:{}.{}", dfb.name, v.name),
+                    message: format!(
+                        "DFB parameter/variable `{}.{}` uses type `{}` which is not declared in this file",
+                        dfb.name, v.name, v.type_name
+                    ),
+                    hint: Some(
+                        "Verify that the DDT/DFB or library EFB exists in the target libset."
+                            .into(),
+                    ),
+                });
+            }
+        }
+    }
+
     // Variables: identifiers, duplicates, types, topological addresses
     let mut var_seen: HashMap<String, String> = HashMap::new();
     let mut declared_vars_upper: HashSet<String> = HashSet::new();
     let mut constants_upper: HashSet<String> = HashSet::new();
-    // Address occupancy maps:
     // Exact string address -> first var name
     let mut exact_addr_map: HashMap<String, String> = HashMap::new();
-    // Word memory occupancy (%MW<n> occupied by %MW<n>, %MD<n>/%MD<n-1>, %MF<n>/%MF<n-1>)
-    let mut mw_occupancy: BTreeMap<u32, Vec<(String, String)>> = BTreeMap::new();
+    // Word memory intervals: (start_mw, end_mw_exclusive, var_name, norm_addr)
+    let mut mw_intervals: Vec<(u32, u32, String, String)> = Vec::new();
 
     for v in &doc.variables {
         let up = v.name.to_ascii_uppercase();
@@ -202,50 +274,47 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                         ),
                     });
                 }
-                if let Some((start_mw, span)) = parse_mw_span(&norm, &v.type_name) {
-                    for slot in start_mw..start_mw.saturating_add(span) {
-                        mw_occupancy
-                            .entry(slot)
-                            .or_default()
-                            .push((v.name.clone(), norm.clone()));
-                    }
+                if let Some((start_mw, span)) = parse_mw_span(&norm, &v.type_name, &ddt_map) {
+                    let end_mw = start_mw.saturating_add(span.max(1));
+                    mw_intervals.push((start_mw, end_mw, v.name.clone(), norm));
                 }
             }
         }
     }
 
-    // Report multi-word %MW/%MD/%MF partial overlaps (excluding exact duplicates already reported)
+    // Report multi-word %MW/%MD/%MF/ARRAY/STRING/DDT interval overlaps
+    // (excluding exact duplicates already reported as CE1030).
+    mw_intervals.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut reported_pairs: HashSet<(String, String)> = HashSet::new();
-    for (slot, owners) in &mw_occupancy {
-        if owners.len() > 1 {
-            for i in 0..owners.len() {
-                for j in (i + 1)..owners.len() {
-                    let (v1, a1) = &owners[i];
-                    let (v2, a2) = &owners[j];
-                    if a1 == a2 {
-                        continue; // already flagged as exact duplicate
-                    }
-                    let pair = if v1 <= v2 {
-                        (v1.clone(), v2.clone())
-                    } else {
-                        (v2.clone(), v1.clone())
-                    };
-                    if reported_pairs.insert(pair) {
-                        diags.push(ValidationDiagnostic {
-                            code: "CE1032".into(),
-                            severity: "error".into(),
-                            category: "addressing".into(),
-                            location: format!("Memory:%MW{slot}"),
-                            message: format!(
-                                "Memory word `%MW{slot}` overlaps between `{v1}` ({a1}) and `{v2}` ({a2})"
-                            ),
-                            hint: Some(
-                                "%MD/%MF/32-bit types occupy 2 consecutive %MW registers (e.g. %MD100 uses %MW100 and %MW101)."
-                                    .into(),
-                            ),
-                        });
-                    }
-                }
+    for i in 0..mw_intervals.len() {
+        let (_, end1, v1, a1) = &mw_intervals[i];
+        for (start2, _, v2, a2) in &mw_intervals[i + 1..] {
+            if *start2 >= *end1 {
+                break;
+            }
+            if a1 == a2 {
+                continue; // already flagged as exact duplicate (CE1030)
+            }
+            let pair = if v1 <= v2 {
+                (v1.clone(), v2.clone())
+            } else {
+                (v2.clone(), v1.clone())
+            };
+            if reported_pairs.insert(pair) {
+                let slot = *start2;
+                diags.push(ValidationDiagnostic {
+                    code: "CE1032".into(),
+                    severity: "error".into(),
+                    category: "addressing".into(),
+                    location: format!("Memory:%MW{slot}"),
+                    message: format!(
+                        "Memory word `%MW{slot}` overlaps between `{v1}` ({a1}) and `{v2}` ({a2})"
+                    ),
+                    hint: Some(
+                        "Multi-word types (%MD/%MF, 32/64-bit scalars, arrays, strings, and DDTs) occupy consecutive %MW registers."
+                            .into(),
+                    ),
+                });
             }
         }
     }
@@ -284,7 +353,7 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
         }
     }
 
-    // Sections: duplicate names, orphan sections, FMId checks, ST lint
+    // Sections: duplicate names, orphan sections, FMId checks, ST & SFC ST lint
     let mut sec_seen: HashMap<String, String> = HashMap::new();
     let mut st_scope = declared_vars_upper.clone();
     for d in &doc.dfbs {
@@ -292,6 +361,7 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
     }
     for s in &doc.sections {
         st_scope.insert(s.name.to_ascii_uppercase());
+        collect_sfc_steps(&s.body, &mut st_scope);
     }
 
     for sec in &doc.sections {
@@ -338,34 +408,52 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 hint: None,
             });
         }
-        if opts.include_st_lint
-            && sec.language == "ST"
-            && let Some(code) = &sec.body.text
-        {
+        if opts.include_st_lint {
             let scope = if doc.variables.is_empty() {
                 None
             } else {
                 Some(&st_scope)
             };
-            let lint = lint_st(code, scope, Some(&constants_upper));
-            for d in lint.diagnostics {
-                diags.push(ValidationDiagnostic {
-                    code: d.code,
-                    severity: d.severity,
-                    category: "st_lint".into(),
-                    location: format!("Section:{}:{}", sec.name, d.line),
-                    message: d.message,
-                    hint: d.hint,
-                });
+            if sec.language == "ST"
+                && let Some(code) = &sec.body.text
+            {
+                let lint = lint_st(code, scope, Some(&constants_upper));
+                for d in lint.diagnostics {
+                    diags.push(ValidationDiagnostic {
+                        code: d.code,
+                        severity: d.severity,
+                        category: "st_lint".into(),
+                        location: format!("Section:{}:{}", sec.name, d.line),
+                        message: d.message,
+                        hint: d.hint,
+                    });
+                }
+            }
+            if !sec.body.sfc_parts.is_empty() {
+                lint_sfc_parts_st(
+                    &sec.body.sfc_parts,
+                    &format!("Section:{}", sec.name),
+                    scope,
+                    Some(&constants_upper),
+                    &mut diags,
+                );
             }
         }
     }
 
-    // DFB ST lint (with local scope)
+    // DFB ST lint with strictly isolated DFB local scope & local constants
     if opts.include_st_lint {
+        let dfb_names_upper: HashSet<String> = doc
+            .dfbs
+            .iter()
+            .map(|d| d.name.to_ascii_uppercase())
+            .collect();
+
         for dfb in &doc.dfbs {
-            let mut local_scope = st_scope.clone();
+            let mut local_scope = dfb_names_upper.clone();
             local_scope.insert(dfb.name.to_ascii_uppercase());
+            let mut local_constants: HashSet<String> = HashSet::new();
+
             for v in dfb
                 .inputs
                 .iter()
@@ -373,15 +461,29 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 .chain(&dfb.outputs)
                 .chain(&dfb.public_vars)
                 .chain(&dfb.private_vars)
-                .chain(&dfb.external_vars)
             {
-                local_scope.insert(v.name.to_ascii_uppercase());
+                let up = v.name.to_ascii_uppercase();
+                local_scope.insert(up.clone());
+                if v.is_constant() {
+                    local_constants.insert(up);
+                }
+            }
+            for v in &dfb.external_vars {
+                let up = v.name.to_ascii_uppercase();
+                local_scope.insert(up.clone());
+                if v.is_constant() || constants_upper.contains(&up) {
+                    local_constants.insert(up);
+                }
             }
             for sub in &dfb.sections {
+                collect_sfc_steps(&sub.body, &mut local_scope);
+            }
+
+            for sub in &dfb.sections {
                 if sub.language == "ST"
-                    && let Some(code) = &sub.source
+                    && let Some(code) = sub.source.as_deref().or(sub.body.text.as_deref())
                 {
-                    let lint = lint_st(code, Some(&local_scope), Some(&constants_upper));
+                    let lint = lint_st(code, Some(&local_scope), Some(&local_constants));
                     for d in lint.diagnostics {
                         diags.push(ValidationDiagnostic {
                             code: d.code,
@@ -393,17 +495,26 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                         });
                     }
                 }
+                if !sub.body.sfc_parts.is_empty() {
+                    lint_sfc_parts_st(
+                        &sub.body.sfc_parts,
+                        &format!("DFB:{}.{}", dfb.name, sub.name),
+                        Some(&local_scope),
+                        Some(&local_constants),
+                        &mut diags,
+                    );
+                }
             }
         }
     }
 
-    // Cross-reference broken links (animation tables, operator screens, FBD/LD)
+    // Cross-reference broken links (animation tables, operator screens, FBD/LD/IL/tasks)
     if !doc.variables.is_empty() {
         let xref = build_cross_references(doc);
         for br in xref.broken {
             // Avoid duplicating ST undeclared errors already emitted by ST lint
             if opts.include_st_lint
-                && br.site.container_kind == "section"
+                && (br.site.container_kind == "section" || br.site.container_kind == "dfb")
                 && br.site.language.as_deref() == Some("ST")
             {
                 continue;
@@ -474,34 +585,114 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
     }
 }
 
-pub fn diff_validations(before: &ValidationReport, after: &ValidationReport) -> ValidationDiff {
-    let before_set: HashSet<(&str, &str, &str)> = before
-        .diagnostics
-        .iter()
-        .map(|d| (d.code.as_str(), d.location.as_str(), d.message.as_str()))
-        .collect();
-    let after_set: HashSet<(&str, &str, &str)> = after
-        .diagnostics
-        .iter()
-        .map(|d| (d.code.as_str(), d.location.as_str(), d.message.as_str()))
-        .collect();
+fn collect_sfc_steps(body: &SectionBody, scope: &mut HashSet<String>) {
+    for step in &body.sfc_steps {
+        scope.insert(step.to_ascii_uppercase());
+    }
+    for part in &body.sfc_parts {
+        collect_sfc_steps(&part.body, scope);
+    }
+}
 
-    let added: Vec<_> = after
-        .diagnostics
-        .iter()
-        .filter(|d| {
-            !before_set.contains(&(d.code.as_str(), d.location.as_str(), d.message.as_str()))
-        })
-        .cloned()
-        .collect();
-    let resolved: Vec<_> = before
-        .diagnostics
-        .iter()
-        .filter(|d| {
-            !after_set.contains(&(d.code.as_str(), d.location.as_str(), d.message.as_str()))
-        })
-        .cloned()
-        .collect();
+fn lint_sfc_parts_st(
+    parts: &[SfcPart],
+    parent_prefix: &str,
+    scope: Option<&HashSet<String>>,
+    constants: Option<&HashSet<String>>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    for part in parts {
+        let prefix = format!("{parent_prefix}/{}[{}]", part.kind, part.name);
+        if part.language == "ST"
+            && let Some(code) = part.source.as_deref().or(part.body.text.as_deref())
+        {
+            // SFC ST transitions assign their result to the transition's own name (`Tr_1 := ...;`).
+            let owned_scope;
+            let effective_scope = if part.kind == "transition" && !part.name.is_empty() {
+                if let Some(base) = scope {
+                    let mut extended = base.clone();
+                    extended.insert(part.name.to_ascii_uppercase());
+                    owned_scope = extended;
+                    Some(&owned_scope)
+                } else {
+                    None
+                }
+            } else {
+                scope
+            };
+            let lint = lint_st(code, effective_scope, constants);
+            for d in lint.diagnostics {
+                diags.push(ValidationDiagnostic {
+                    code: d.code,
+                    severity: d.severity,
+                    category: "st_lint".into(),
+                    location: format!("{prefix}:{}", d.line),
+                    message: d.message,
+                    hint: d.hint,
+                });
+            }
+        }
+        if !part.body.sfc_parts.is_empty() {
+            lint_sfc_parts_st(&part.body.sfc_parts, &prefix, scope, constants, diags);
+        }
+    }
+}
+
+fn strip_location_line(loc: &str) -> &str {
+    if let Some((prefix, suffix)) = loc.rsplit_once(':')
+        && prefix.contains(':')
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return prefix;
+    }
+    loc
+}
+
+fn diag_key(d: &ValidationDiagnostic) -> (&str, &str, &str) {
+    (
+        d.code.as_str(),
+        strip_location_line(&d.location),
+        d.message.as_str(),
+    )
+}
+
+pub fn diff_validations(before: &ValidationReport, after: &ValidationReport) -> ValidationDiff {
+    let mut before_counts: HashMap<(&str, &str, &str), usize> = HashMap::new();
+    for d in &before.diagnostics {
+        *before_counts.entry(diag_key(d)).or_insert(0) += 1;
+    }
+    let mut after_counts: HashMap<(&str, &str, &str), usize> = HashMap::new();
+    for d in &after.diagnostics {
+        *after_counts.entry(diag_key(d)).or_insert(0) += 1;
+    }
+
+    let mut remaining_before = before_counts;
+    let mut added = Vec::new();
+    for d in &after.diagnostics {
+        let key = diag_key(d);
+        if let Some(cnt) = remaining_before.get_mut(&key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+        } else {
+            added.push(d.clone());
+        }
+    }
+
+    let mut remaining_after = after_counts;
+    let mut resolved = Vec::new();
+    for d in &before.diagnostics {
+        let key = diag_key(d);
+        if let Some(cnt) = remaining_after.get_mut(&key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+        } else {
+            resolved.push(d.clone());
+        }
+    }
+
     let unchanged_count = after.diagnostics.len().saturating_sub(added.len());
     let regression = added.iter().any(|d| d.severity == "error");
 
@@ -555,34 +746,115 @@ pub fn to_sarif(report: &ValidationReport, file_path: &Path) -> Value {
 
 fn is_known_type(type_name: &str, declared_types: &HashSet<String>) -> bool {
     let trimmed = type_name.trim();
+    let up = trimmed.to_ascii_uppercase();
+    if up.starts_with("ARRAY[") || up.starts_with("ARRAY ") {
+        if let Some((_, elem)) = up.split_once(" OF ") {
+            return is_known_type(elem, declared_types);
+        }
+        return false;
+    }
     if is_builtin_type(trimmed) {
         return true;
     }
-    let up = trimmed.to_ascii_uppercase();
-    if declared_types.contains(&up) {
-        return true;
+    declared_types.contains(&up)
+}
+
+/// Parses array dimension bounds (e.g. `0..9` or `0..1, 0..2`) into total element count.
+fn parse_array_element_count(array_prefix_upper: &str) -> u32 {
+    let Some(lb) = array_prefix_upper.find('[') else {
+        return 1;
+    };
+    let Some(rb) = array_prefix_upper.rfind(']') else {
+        return 1;
+    };
+    if rb <= lb {
+        return 1;
     }
-    if let Some(idx) = up.find(" OF ") {
-        let elem = up[idx + 4..].trim();
-        return is_builtin_type(elem) || declared_types.contains(elem);
+    let inner = &array_prefix_upper[lb + 1..rb];
+    let mut total = 1u32;
+    for dim in inner.split(',') {
+        let dim = dim.trim();
+        let count = if let Some((lo_s, hi_s)) = dim.split_once("..") {
+            match (lo_s.trim().parse::<i64>(), hi_s.trim().parse::<i64>()) {
+                (Ok(lo), Ok(hi)) if hi >= lo => u32::try_from(hi - lo + 1).unwrap_or(u32::MAX),
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        total = total.saturating_mul(count.max(1));
     }
-    false
+    total.max(1)
+}
+
+/// Computes approximate byte footprint of an IEC / DDT type for `%MW` interval overlap detection.
+fn type_byte_size(type_name: &str, ddt_map: &HashMap<String, &DdtDef>, depth: usize) -> u32 {
+    if depth > 16 {
+        return 2;
+    }
+    let up = type_name.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "BOOL" | "EBOOL" | "BYTE" | "SINT" | "USINT" => return 1,
+        "INT" | "UINT" | "WORD" => return 2,
+        "DINT" | "UDINT" | "REAL" | "DWORD" | "TIME" | "DATE" | "TOD" | "TIME_OF_DAY" => return 4,
+        "LINT" | "ULINT" | "LREAL" | "LWORD" | "DT" | "DATE_AND_TIME" => return 8,
+        "STRING" => return 16,
+        "WSTRING" => return 32,
+        _ => {}
+    }
+    if let Some(inner) = up.strip_prefix("STRING[").and_then(|s| s.strip_suffix(']'))
+        && let Ok(n) = inner.trim().parse::<u32>()
+    {
+        return n.max(1);
+    }
+    if let Some(inner) = up
+        .strip_prefix("WSTRING[")
+        .and_then(|s| s.strip_suffix(']'))
+        && let Ok(n) = inner.trim().parse::<u32>()
+    {
+        return n.max(1).saturating_mul(2);
+    }
+    if (up.starts_with("ARRAY[") || up.starts_with("ARRAY "))
+        && let Some((prefix, elem)) = up.split_once(" OF ")
+    {
+        let count = parse_array_element_count(prefix);
+        let elem_bytes = type_byte_size(elem, ddt_map, depth + 1);
+        return count.saturating_mul(elem_bytes).max(2);
+    }
+    if let Some(ddt) = ddt_map.get(&up) {
+        if let Some(arr) = &ddt.array_def {
+            return type_byte_size(arr, ddt_map, depth + 1);
+        }
+        let mut offset = 0u32;
+        for f in &ddt.fields {
+            let fsize = type_byte_size(&f.type_name, ddt_map, depth + 1);
+            if fsize >= 2 && !offset.is_multiple_of(2) {
+                offset = offset.saturating_add(1);
+            }
+            offset = offset.saturating_add(fsize);
+        }
+        return offset.max(2);
+    }
+    2
+}
+
+fn type_word_span(type_name: &str, ddt_map: &HashMap<String, &DdtDef>) -> u32 {
+    type_byte_size(type_name, ddt_map, 0).div_ceil(2).max(1)
 }
 
 /// Parses `%MW<n>`, `%MD<n>`, `%MF<n>` into `(start_word, word_span)`.
-fn parse_mw_span(addr_upper: &str, type_name: &str) -> Option<(u32, u32)> {
+fn parse_mw_span(
+    addr_upper: &str,
+    type_name: &str,
+    ddt_map: &HashMap<String, &DdtDef>,
+) -> Option<(u32, u32)> {
     // Bit extraction like %MW100.3 does not conflict with another bit of %MW100.
     if addr_upper.contains('.') {
         return None;
     }
     if let Some(rest) = addr_upper.strip_prefix("%MW") {
         let idx = rest.parse::<u32>().ok()?;
-        let up_type = type_name.trim().to_ascii_uppercase();
-        let span = match up_type.as_str() {
-            "DINT" | "UDINT" | "REAL" | "DWORD" | "TIME" => 2,
-            "LINT" | "ULINT" | "LREAL" | "LWORD" => 4,
-            _ => 1,
-        };
+        let span = type_word_span(type_name, ddt_map);
         return Some((idx, span));
     }
     if let Some(rest) = addr_upper
@@ -590,7 +862,8 @@ fn parse_mw_span(addr_upper: &str, type_name: &str) -> Option<(u32, u32)> {
         .or_else(|| addr_upper.strip_prefix("%MF"))
     {
         let idx = rest.parse::<u32>().ok()?;
-        return Some((idx, 2));
+        let span = type_word_span(type_name, ddt_map).max(2);
+        return Some((idx, span));
     }
     None
 }
