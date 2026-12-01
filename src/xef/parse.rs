@@ -3,7 +3,7 @@
 use super::model::*;
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Raw loaded exchange file (XML text plus optional `.ZEF` archive metadata).
@@ -15,29 +15,64 @@ pub struct LoadedXml {
     pub zef_extra_entries: Vec<String>,
 }
 
+/// Maximum number of XML bytes accepted from a raw `.XEF` file or a decompressed `.ZEF` entry (256 MiB).
+pub const MAX_XML_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Loads raw XML text from `.XEF`/`.XFM`/`.XSY`/etc. or extracts the inner `.xef` from a `.ZEF` ZIP archive.
 pub fn load_xml_from_path(path: &Path) -> Result<LoadedXml> {
+    load_xml_from_path_with_limit(path, MAX_XML_BYTES)
+}
+
+fn format_byte_limit(limit: u64) -> String {
+    if limit >= 1024 * 1024 {
+        format!("{} MiB", limit / (1024 * 1024))
+    } else {
+        format!("{limit} bytes")
+    }
+}
+
+/// Same as [`load_xml_from_path`] with an explicit decompressed/raw XML byte cap.
+pub fn load_xml_from_path_with_limit(path: &Path, limit: u64) -> Result<LoadedXml> {
     if !path.is_file() {
         return Err(Error::new(
             "file_error",
             format!("File does not exist: {}", path.display()),
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| {
+    let read_err = |e: std::io::Error| {
         Error::new(
             "file_error",
             format!("Could not read {}: {e}", path.display()),
         )
-    })?;
+    };
+    let mut file = std::fs::File::open(path).map_err(read_err)?;
 
-    // ZIP magic bytes: PK\x03\x04 (covers .ZEF and any zipped Control Expert archive).
-    let is_zip = bytes.len() >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B;
+    // ZIP magic bytes: PK (covers .ZEF and any zipped Control Expert archive).
+    let mut magic = [0u8; 2];
+    let magic_len = file.read(&mut magic).map_err(read_err)?;
+    let is_zip = magic_len == 2 && magic == [0x50, 0x4B];
+    file.seek(SeekFrom::Start(0)).map_err(read_err)?;
     if is_zip
         || path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zef"))
     {
-        return extract_from_zef(&bytes, path);
+        return extract_from_zef(file, path, limit);
+    }
+
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(read_err)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::new(
+            "file_too_large",
+            format!(
+                "{} exceeds the {} XML size limit",
+                path.display(),
+                format_byte_limit(limit)
+            ),
+        ));
     }
 
     let xml = decode_xml_bytes(&bytes)?;
@@ -49,56 +84,93 @@ pub fn load_xml_from_path(path: &Path) -> Result<LoadedXml> {
     })
 }
 
-fn extract_from_zef(bytes: &[u8], path: &Path) -> Result<LoadedXml> {
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| {
+/// Rejects ZIP entry names that are absolute or contain `..` components (zip-slip).
+pub fn validate_zef_entry_name(name: &str) -> Result<()> {
+    let normalized = name.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    let absolute = normalized.starts_with('/')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic());
+    if absolute || normalized.split('/').any(|c| c == "..") || normalized.contains('\0') {
+        return Err(Error::new(
+            "invalid_xef",
+            format!("Unsafe entry path `{name}` inside .ZEF archive (absolute or `..` component)"),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Result<LoadedXml> {
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| {
         Error::new(
             "invalid_xef",
             format!("Could not open .ZEF archive {}: {e}", path.display()),
         )
     })?;
 
-    let mut xml_entry_name: Option<String> = None;
+    let mut xml_entry: Option<(usize, String)> = None;
     let mut extra_entries = Vec::new();
 
     for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| {
+        let entry = archive.by_index_raw(i).map_err(|e| {
             Error::new(
                 "invalid_xef",
                 format!("Corrupt .ZEF entry #{i} in {}: {e}", path.display()),
             )
         })?;
         let name = entry.name().to_owned();
-        if xml_entry_name.is_none()
+        validate_zef_entry_name(&name)?;
+        if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
+            continue;
+        }
+        if xml_entry.is_none()
             && (name.to_ascii_lowercase().ends_with(".xef")
                 || name.eq_ignore_ascii_case("unitpro.xef"))
         {
-            xml_entry_name = Some(name);
+            xml_entry = Some((i, name));
         } else {
             extra_entries.push(name);
         }
     }
 
-    let Some(xml_name) = xml_entry_name else {
+    let Some((xml_index, xml_name)) = xml_entry else {
         return Err(Error::new(
             "invalid_xef",
             format!("No .xef entry found inside .ZEF archive {}", path.display()),
         ));
     };
 
-    let mut entry = archive.by_name(&xml_name).map_err(|e| {
+    let too_large = || {
+        Error::new(
+            "file_too_large",
+            format!(
+                "{xml_name} inside {} exceeds the {} decompressed XML limit (possible zip bomb)",
+                path.display(),
+                format_byte_limit(limit)
+            ),
+        )
+    };
+    let entry = archive.by_index(xml_index).map_err(|e| {
         Error::new(
             "invalid_xef",
             format!("Could not read {xml_name} from {}: {e}", path.display()),
         )
     })?;
+    if entry.size() > limit {
+        return Err(too_large());
+    }
     let mut xml_bytes = Vec::new();
-    entry.read_to_end(&mut xml_bytes).map_err(|e| {
-        Error::new(
-            "invalid_xef",
-            format!("Failed reading {xml_name} from {}: {e}", path.display()),
-        )
-    })?;
+    entry
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut xml_bytes)
+        .map_err(|e| {
+            Error::new(
+                "invalid_xef",
+                format!("Failed reading {xml_name} from {}: {e}", path.display()),
+            )
+        })?;
+    if xml_bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
 
     let xml = decode_xml_bytes(&xml_bytes)?;
     Ok(LoadedXml {
@@ -109,38 +181,121 @@ fn extract_from_zef(bytes: &[u8], path: &Path) -> Result<LoadedXml> {
     })
 }
 
-/// Decodes UTF-8 (with optional BOM), UTF-16LE/BE (with BOM), or Windows-1252 fallback.
+/// Windows-1252 mapping for bytes `0x80..=0x9F` (undefined slots map to the same C1 code point).
+const WIN1252_HIGH: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+fn decode_win1252(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x80..=0x9F => WIN1252_HIGH[(b - 0x80) as usize],
+            _ => b as char,
+        })
+        .collect()
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(Error::new(
+            "invalid_xef",
+            "Malformed UTF-16 XML: odd number of bytes",
+        ));
+    }
+    let units = bytes.as_chunks::<2>().0.iter().map(|c| {
+        if little_endian {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        }
+    });
+    char::decode_utf16(units)
+        .collect::<std::result::Result<String, _>>()
+        .map_err(|e| {
+            Error::new(
+                "invalid_xef",
+                format!("Malformed UTF-16 XML: invalid surrogate ({e})"),
+            )
+        })
+}
+
+/// Decodes UTF-8 (with optional BOM), UTF-16LE/BE (BOM or `<` sniffing), or Windows-1252 fallback.
 pub fn decode_xml_bytes(bytes: &[u8]) -> Result<String> {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return Ok(String::from_utf8_lossy(&bytes[3..]).into_owned());
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest)
+            .map(str::to_owned)
+            .map_err(|e| Error::new("invalid_xef", format!("Malformed UTF-8 XML after BOM: {e}")));
     }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let u16s: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return Ok(String::from_utf16_lossy(&u16s));
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
     }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let u16s: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return Ok(String::from_utf16_lossy(&u16s));
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    // BOM-less UTF-16 whose first character is `<`.
+    if bytes.len() >= 4 && bytes[0] == b'<' && bytes[1] == 0 && bytes[2] != 0 && bytes[3] == 0 {
+        return decode_utf16(bytes, true);
+    }
+    if bytes.len() >= 4 && bytes[0] == 0 && bytes[1] == b'<' && bytes[2] == 0 && bytes[3] != 0 {
+        return decode_utf16(bytes, false);
     }
     match std::str::from_utf8(bytes) {
         Ok(s) => Ok(s.to_owned()),
-        Err(_) => {
-            // Latin-1 / Windows-1252 lossless byte-to-char fallback (common in older Unity Pro exports)
-            Ok(bytes.iter().map(|&b| b as char).collect())
-        }
+        // Windows-1252 fallback (common in older Unity Pro exports).
+        Err(_) => Ok(decode_win1252(bytes)),
     }
 }
 
+/// Rewrites a non-UTF-8 `encoding="..."` pseudo-attribute of the XML declaration to `UTF-8`,
+/// so text that has been decoded to a Rust `String` can be written back as UTF-8 bytes.
+pub fn normalize_xml_prolog_to_utf8(xml: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let body = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let lead_ws = body.len() - body.trim_start().len();
+    let trimmed = &body[lead_ws..];
+    if !trimmed.starts_with("<?xml") {
+        return Cow::Borrowed(body);
+    }
+    let Some(decl_len) = trimmed.find("?>") else {
+        return Cow::Borrowed(body);
+    };
+    let decl = &trimmed[..decl_len];
+    let Some(enc_pos) = decl.find("encoding") else {
+        return Cow::Borrowed(body);
+    };
+    let after = &decl[enc_pos + "encoding".len()..];
+    let after_trim = after.trim_start();
+    let Some(after_eq) = after_trim.strip_prefix('=') else {
+        return Cow::Borrowed(body);
+    };
+    let after_eq_trim = after_eq.trim_start();
+    let Some(quote) = after_eq_trim
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'')
+    else {
+        return Cow::Borrowed(body);
+    };
+    let value_rest = &after_eq_trim[1..];
+    let Some(value_len) = value_rest.find(quote) else {
+        return Cow::Borrowed(body);
+    };
+    let value = &value_rest[..value_len];
+    if value.eq_ignore_ascii_case("utf-8") {
+        return Cow::Borrowed(body);
+    }
+    // Absolute offset of the value inside `body`.
+    let value_start = value_rest.as_ptr() as usize - body.as_ptr() as usize;
+    let mut out = String::with_capacity(body.len());
+    out.push_str(&body[..value_start]);
+    out.push_str("UTF-8");
+    out.push_str(&body[value_start + value_len..]);
+    Cow::Owned(out)
+}
 pub fn parse_file(path: &Path) -> Result<ProjectDoc> {
     let loaded = load_xml_from_path(path)?;
     let mut doc = parse_xml(&loaded.xml)?;
@@ -270,11 +425,21 @@ fn opt_attr(node: roxmltree::Node, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Concatenates every direct text/CDATA child of `node` (roxmltree's `Node::text()` only returns
+/// the first one, which truncates content after an XML comment or processing instruction).
+fn element_text(node: roxmltree::Node) -> Option<String> {
+    let mut out: Option<String> = None;
+    for t in node.children().filter(|c| c.is_text()) {
+        out.get_or_insert_with(String::new)
+            .push_str(t.text().unwrap_or_default());
+    }
+    out
+}
+
 fn child_text(node: roxmltree::Node, tag: &str) -> Option<String> {
     elements(node)
         .find(|c| c.tag_name().name() == tag)
-        .and_then(|c| c.text())
-        .map(|s| s.to_owned())
+        .and_then(element_text)
 }
 
 fn parse_variable(node: roxmltree::Node) -> Variable {
@@ -289,7 +454,7 @@ fn parse_variable(node: roxmltree::Node) -> Variable {
     };
     for child in elements(node) {
         match child.tag_name().name() {
-            "comment" => var.comment = Some(child.text().unwrap_or_default().to_owned()),
+            "comment" => var.comment = Some(element_text(child).unwrap_or_default()),
             "attribute" => {
                 if let (Some(k), Some(v)) = (child.attribute("name"), child.attribute("value")) {
                     var.attributes.insert(k.to_owned(), v.to_owned());
@@ -319,8 +484,8 @@ fn collect_instance_inits(node: roxmltree::Node, prefix: &str, out: &mut BTreeMa
     for child in elements(node) {
         match child.tag_name().name() {
             "value" => {
-                if let Some(t) = child.text() {
-                    out.insert(full.clone(), t.to_owned());
+                if let Some(t) = element_text(child) {
+                    out.insert(full.clone(), t);
                 }
             }
             "instanceElementDesc" => collect_instance_inits(child, &full, out),
@@ -340,8 +505,8 @@ fn parse_ddt(node: roxmltree::Node) -> DdtDef {
     };
     for child in elements(node) {
         match child.tag_name().name() {
-            "comment" => ddt.comment = Some(child.text().unwrap_or_default().to_owned()),
-            "array" => ddt.array_def = child.text().map(|s| s.trim().to_owned()),
+            "comment" => ddt.comment = Some(element_text(child).unwrap_or_default()),
+            "array" => ddt.array_def = element_text(child).map(|s| s.trim().to_owned()),
             "structure" => {
                 for v in elements(child) {
                     if v.tag_name().name() == "variables" {
@@ -382,9 +547,15 @@ fn parse_dfb(node: roxmltree::Node) -> DfbDef {
         }
     };
 
+    // `<ExternalToolsOnly>` mirrors the primary parameter lists; use it only as a fallback.
+    let mut mirror_inputs = Vec::new();
+    let mut mirror_inouts = Vec::new();
+    let mut mirror_outputs = Vec::new();
+    let mut mirror_public = Vec::new();
+
     for child in elements(node) {
         match child.tag_name().name() {
-            "comment" => dfb.comment = Some(child.text().unwrap_or_default().to_owned()),
+            "comment" => dfb.comment = Some(element_text(child).unwrap_or_default()),
             "crypted" => dfb.encrypted = true,
             "inputParameters" => collect_vars(child, &mut dfb.inputs),
             "inOutParameters" => collect_vars(child, &mut dfb.inouts),
@@ -395,10 +566,10 @@ fn parse_dfb(node: roxmltree::Node) -> DfbDef {
             "ExternalToolsOnly" => {
                 for sub in elements(child) {
                     match sub.tag_name().name() {
-                        "inputParameters" => collect_vars(sub, &mut dfb.inputs),
-                        "inOutParameters" => collect_vars(sub, &mut dfb.inouts),
-                        "outputParameters" => collect_vars(sub, &mut dfb.outputs),
-                        "publicLocalVariables" => collect_vars(sub, &mut dfb.public_vars),
+                        "inputParameters" => collect_vars(sub, &mut mirror_inputs),
+                        "inOutParameters" => collect_vars(sub, &mut mirror_inouts),
+                        "outputParameters" => collect_vars(sub, &mut mirror_outputs),
+                        "publicLocalVariables" => collect_vars(sub, &mut mirror_public),
                         _ => {}
                     }
                 }
@@ -418,6 +589,18 @@ fn parse_dfb(node: roxmltree::Node) -> DfbDef {
             }
             _ => {}
         }
+    }
+    if dfb.inputs.is_empty() {
+        dfb.inputs = mirror_inputs;
+    }
+    if dfb.inouts.is_empty() {
+        dfb.inouts = mirror_inouts;
+    }
+    if dfb.outputs.is_empty() {
+        dfb.outputs = mirror_outputs;
+    }
+    if dfb.public_vars.is_empty() {
+        dfb.public_vars = mirror_public;
     }
     dfb
 }
@@ -588,11 +771,11 @@ fn parse_section_body(container: roxmltree::Node) -> (String, SectionBody) {
     for child in elements(container) {
         match child.tag_name().name() {
             "STSource" => {
-                body.text = Some(child.text().unwrap_or_default().to_owned());
+                body.text = Some(element_text(child).unwrap_or_default());
                 return ("ST".to_owned(), body);
             }
             "ILSource" => {
-                body.text = Some(child.text().unwrap_or_default().to_owned());
+                body.text = Some(element_text(child).unwrap_or_default());
                 return ("IL".to_owned(), body);
             }
             "FBDSource" => {
@@ -779,9 +962,7 @@ fn parse_io_conf(node: roxmltree::Node, hw: &mut HardwareInfo) {
         if plc.tag_name().name() != "PLC" {
             continue;
         }
-        hw.plc_family = opt_attr(plc, "autoRun")
-            .and(None)
-            .or_else(|| opt_attr(plc, "family"));
+        hw.plc_family = opt_attr(plc, "family");
         for desc in plc.descendants().filter(|n| n.is_element()) {
             if desc.tag_name().name() == "partItem" {
                 let part = opt_attr(desc, "partNumber").unwrap_or_default();
@@ -791,9 +972,7 @@ fn parse_io_conf(node: roxmltree::Node, hw: &mut HardwareInfo) {
                     .parent_element()
                     .map(|p| p.tag_name().name().to_owned())
                     .unwrap_or_default();
-                if (parent_tag == "PLC"
-                    || parent_tag == "CPU"
-                    || part.starts_with("BME") && part.contains('P'))
+                if (parent_tag == "PLC" || parent_tag == "CPU" || is_cpu_part_number(&part))
                     && hw.cpu_part_number.is_none()
                     && !part.is_empty()
                 {
@@ -852,13 +1031,31 @@ fn parse_io_conf(node: roxmltree::Node, hw: &mut HardwareInfo) {
     }
 }
 
+/// Heuristic for CPU catalogue references (Modicon M580/M340/Quantum, Premium).
+fn is_cpu_part_number(part: &str) -> bool {
+    let up = part.to_ascii_uppercase();
+    ["BMEP58", "BMEH58", "BMXP34", "140CPU", "TSXP57", "TSXH57"]
+        .iter()
+        .any(|p| up.starts_with(p))
+}
+
+fn is_comm_network_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "ethNet" | "ethernet" | "fipway" | "modbusPlus" | "netLink"
+    )
+}
+
 fn parse_comm(node: roxmltree::Node, hw: &mut HardwareInfo) {
     for desc in node.descendants().filter(|n| n.is_element()) {
         let tag = desc.tag_name().name();
-        if matches!(
-            tag,
-            "ethNet" | "ethernet" | "fipway" | "modbusPlus" | "netLink"
-        ) {
+        // Nested network tags are folded into their outermost network (avoids double counting).
+        let nested = desc
+            .ancestors()
+            .skip(1)
+            .take_while(|a| *a != node)
+            .any(|a| a.is_element() && is_comm_network_tag(a.tag_name().name()));
+        if is_comm_network_tag(tag) && !nested {
             let name = opt_attr(desc, "name")
                 .or_else(|| opt_attr(desc, "netName"))
                 .unwrap_or_else(|| tag.to_owned());
@@ -890,9 +1087,7 @@ fn parse_comm(node: roxmltree::Node, hw: &mut HardwareInfo) {
                     gw = opt_attr(sub, "gatewayAddress").or_else(|| opt_attr(sub, "gateway"));
                 }
             }
-            if tag == "network" && ip.is_none() && props.is_empty() {
-                continue;
-            }
+
             hw.networks.push(CommNetwork {
                 kind: tag.to_owned(),
                 name,
@@ -995,19 +1190,15 @@ pub fn decode_screen_object_desc(desc: &str) -> DecodedScreenObject {
         .collect();
 
     let (x, y, w, h) = if nums.len() >= 4 {
+        // `x1 y1 x2 y2`: corner coordinates. Horizontal/vertical lines have a zero extent and
+        // reversed corners are normalised; subtraction saturates to avoid overflow on corrupt input.
         let (x1, y1, x2, y2) = (nums[0], nums[1], nums[2], nums[3]);
-        if x2 >= x1 && y2 >= y1 && (x2 - x1) > 0 && (y2 - y1) > 0 {
-            (Some(x1), Some(y1), Some(x2 - x1), Some(y2 - y1))
-        } else if x2 > 0 && y2 > 0 {
-            (Some(x1), Some(y1), Some(x2), Some(y2))
-        } else {
-            (
-                Some(x1.min(x2)),
-                Some(y1.min(y2)),
-                Some((x2 - x1).abs()),
-                Some((y2 - y1).abs()),
-            )
-        }
+        (
+            Some(x1.min(x2)),
+            Some(y1.min(y2)),
+            Some(x2.saturating_sub(x1).saturating_abs()),
+            Some(y2.saturating_sub(y1).saturating_abs()),
+        )
     } else {
         (None, None, None, None)
     };

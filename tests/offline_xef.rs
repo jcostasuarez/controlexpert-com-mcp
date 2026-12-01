@@ -653,12 +653,129 @@ fn validates_against_official_xsd_when_installed() {
         assert_eq!(report.errors, 0);
     }
 
+    // Build an official-XSD-compliant FEFExchangeFile fixture (including animationTable & IOScreen
+    // so run_batch insertions must respect FefExchangeFile.xsd <xsd:sequence> ordering).
+    const XSD_VALID_XEF: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<FEFExchangeFile>
+	<fileHeader company="Schneider Automation" product="Control Expert V15.1" dateTime="date_and_time#2026-10-18-12:00:00" content="Project source file"/>
+	<contentHeader name="PlantDemo" version="1.2.3" dateTime="date_and_time#2026-10-18-12:00:00">
+		<comment>Demo water treatment plant</comment>
+	</contentHeader>
+	<DDTSource DDTName="T_Pump" version="0.01">
+		<comment>Pump status structure</comment>
+		<structure>
+			<variables name="Run" typeName="BOOL"/>
+			<variables name="Speed" typeName="REAL"/>
+		</structure>
+	</DDTSource>
+	<dataBlock>
+		<variables name="Pump1_Cmd" typeName="BOOL" topologicalAddress="%M10">
+			<comment>Start command for pump 1</comment>
+		</variables>
+		<variables name="Pump1_Status" typeName="T_Pump"/>
+	</dataBlock>
+	<logicConf>
+		<resource resName="M580" resIdent="BMEP582040">
+			<taskDesc task="MAST" taskType="cyclic" valueType="50" maxExecTime="250">
+				<sectionDesc name="PumpControl"/>
+			</taskDesc>
+		</resource>
+	</logicConf>
+	<program>
+		<identProgram name="PumpControl" type="section" task="MAST"/>
+		<STSource>Pump1_Status.Run := Pump1_Cmd;</STSource>
+	</program>
+	<animationTable name="AT_Pumps">
+		<elementDescription name="Pump1_Cmd" typeName="BOOL"/>
+	</animationTable>
+	<IOScreen version="V1.0">
+		<screen name="MainHMI" screenX="800" screenY="600" BKColor="15790320" valScreen="1">
+			<object objectID="9" description="20 30 140 80 0|Start Pump|">
+				<varPilot name="Pump1_Cmd" typeName="BOOL" description="toggle"/>
+			</object>
+		</screen>
+	</IOScreen>
+</FEFExchangeFile>
+"#;
+
     let dir = temp_dir("xsd_check");
     let sample = dir.join("PlantDemo.xef");
-    std::fs::write(&sample, SAMPLE_XEF).unwrap();
+    std::fs::write(&sample, XSD_VALID_XEF).unwrap();
     let report = validate_against_xsd(&sample, &schema_dir).unwrap();
     assert_eq!(report.root_tag, "FEFExchangeFile");
     assert_eq!(report.schema, "FefExchangeFile.xsd");
+    assert!(
+        report.valid,
+        "expected XSD_VALID_XEF to pass official XSD validation: {:?}",
+        report.issues
+    );
+    assert_eq!(report.errors, 0);
+
+    // Output of `run_batch` (new DDT / section / animation table / variable inserted into a file
+    // that already has <animationTable>/<IOScreen>) must remain XSD-valid.
+    let edited = dir.join("PlantDemo_edited.xef");
+    let steps = vec![
+        BatchStep::Variables {
+            operations: vec![VariableEditOp::Add {
+                name: "Added_Flag".into(),
+                type_name: "BOOL".into(),
+                address: None,
+                comment: Some("added by batch".into()),
+                initial_value: None,
+                is_constant: false,
+                attributes: BTreeMap::new(),
+            }],
+        },
+        BatchStep::Ddts {
+            operations: vec![DdtEditOp::Add {
+                name: "T_Added".into(),
+                comment: None,
+                array_def: None,
+                fields: vec![DdtFieldInput {
+                    name: "Value".into(),
+                    type_name: "INT".into(),
+                    comment: None,
+                }],
+            }],
+        },
+        BatchStep::Sections {
+            operations: vec![SectionEditOp::Add {
+                name: "AddedSection".into(),
+                task: "MAST".into(),
+                language: "ST".into(),
+                comment: None,
+                source: "Added_Flag := TRUE;".into(),
+            }],
+        },
+        BatchStep::AnimTables {
+            operations: vec![AnimTableEditOp::Add {
+                name: "AT_Added".into(),
+                comment: None,
+                elements: vec!["Added_Flag".into()],
+            }],
+        },
+    ];
+    run_batch(
+        &sample,
+        &steps,
+        Some(&edited),
+        false,
+        false,
+        false,
+        false,
+        &[],
+        install_dir.to_str().unwrap_or_default(),
+    )
+    .unwrap();
+    let report = validate_against_xsd(&edited, &schema_dir).unwrap();
+    assert_eq!(report.root_tag, "FEFExchangeFile");
+    assert_eq!(report.schema, "FefExchangeFile.xsd");
+    assert!(
+        report.valid,
+        "run_batch output must stay XSD-valid: {:?}",
+        report.issues
+    );
+    assert_eq!(report.errors, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

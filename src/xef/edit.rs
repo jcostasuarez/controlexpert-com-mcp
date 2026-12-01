@@ -1,7 +1,10 @@
 //! Pure-Rust offline XML/ZEF editor, CSV import/export, and atomic multi-step batch engine.
 
 use super::model::ProjectDoc;
-use super::parse::{load_xml_from_path, parse_file, parse_xml};
+use super::parse::{
+    load_xml_from_path, normalize_xml_prolog_to_utf8, parse_file, parse_xml,
+    validate_zef_entry_name,
+};
 use super::st_lint::is_valid_iec_identifier;
 use super::validate::{ValidateOptions, ValidationDiff, diff_validations, validate_project};
 use super::xref::build_cross_references;
@@ -11,7 +14,8 @@ use crate::suggest::format_suggestions;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -355,39 +359,17 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                         let sug = format_suggestions(name, names);
                         Error::invalid(format!("Variable `{name}` not found{sug}"))
                     })?;
-                let new_type = type_name
-                    .as_deref()
-                    .unwrap_or(&existing.type_name)
-                    .to_owned();
-                let new_addr = match address {
-                    Some(opt) => opt.clone(),
-                    None => existing.topological_address.clone(),
+                // Patch in place: only the requested fields change; `<instanceElementDesc>`,
+                // unknown attributes/children and comments of the node are preserved verbatim.
+                let patch = VarPatch {
+                    name: None,
+                    type_name: type_name.as_deref(),
+                    address: address.as_ref().map(|o| o.as_deref()),
+                    comment: comment.as_ref().map(|o| o.as_deref()),
+                    init: initial_value.as_ref().map(|o| o.as_deref()),
+                    is_constant: *is_constant,
                 };
-                let new_comment = match comment {
-                    Some(opt) => opt.clone(),
-                    None => existing.comment.clone(),
-                };
-                let new_init = match initial_value {
-                    Some(opt) => opt.clone(),
-                    None => existing.initial_value.clone(),
-                };
-                let mut attrs = existing.attributes.clone();
-                if let Some(c) = is_constant {
-                    if *c {
-                        attrs.insert("IsConstant".into(), "-1".into());
-                    } else {
-                        attrs.remove("IsConstant");
-                    }
-                }
-                let snippet = render_variable_xml(
-                    &existing.name,
-                    &new_type,
-                    new_addr.as_deref(),
-                    new_comment.as_deref(),
-                    new_init.as_deref(),
-                    &attrs,
-                );
-                current = replace_variable_node(&current, &existing.name, &snippet)?;
+                current = patch_variable_node(&current, &existing.name, &patch)?;
                 changes.push(format!("Updated variable `{}`", existing.name));
             }
             VariableEditOp::Delete { name, force } => {
@@ -417,7 +399,7 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                         ));
                     }
                 }
-                current = replace_variable_node(&current, &existing.name, "")?;
+                current = remove_variable_node(&current, &existing.name)?;
                 changes.push(format!("Deleted variable `{}`", existing.name));
             }
             VariableEditOp::Rename {
@@ -450,15 +432,11 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                         "Cannot rename to `{new_name}`: already exists"
                     )));
                 }
-                let snippet = render_variable_xml(
-                    new_name,
-                    &existing.type_name,
-                    existing.topological_address.as_deref(),
-                    existing.comment.as_deref(),
-                    existing.initial_value.as_deref(),
-                    &existing.attributes,
-                );
-                current = replace_variable_node(&current, &existing.name, &snippet)?;
+                let patch = VarPatch {
+                    name: Some(new_name),
+                    ..VarPatch::default()
+                };
+                current = patch_variable_node(&current, &existing.name, &patch)?;
                 if *update_references {
                     current = rewrite_variable_references(&current, &existing.name, new_name)?;
                 }
@@ -503,19 +481,15 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                         let sug = format_suggestions(source, names);
                         Error::invalid(format!("Source variable `{source}` not found{sug}"))
                     })?;
-                let snippet = render_variable_xml(
-                    new_name,
-                    &existing.type_name,
-                    address
-                        .as_deref()
-                        .or(existing.topological_address.as_deref()),
-                    comment.as_deref().or(existing.comment.as_deref()),
-                    initial_value
-                        .as_deref()
-                        .or(existing.initial_value.as_deref()),
-                    &existing.attributes,
-                );
-                current = insert_into_data_block(&current, &snippet)?;
+                let patch = VarPatch {
+                    name: Some(new_name),
+                    address: address.as_deref().map(Some),
+                    comment: comment.as_deref().map(Some),
+                    init: initial_value.as_deref().map(Some),
+                    ..VarPatch::default()
+                };
+                let cloned = clone_variable_snippet(&current, &existing.name, &patch)?;
+                current = insert_into_data_block(&current, &format!("\t\t{cloned}\n"))?;
                 changes.push(format!("Cloned `{}` -> `{new_name}`", existing.name));
             }
         }
@@ -580,7 +554,7 @@ pub fn apply_ddt_ops(xml: &str, ops: &[DdtEditOp]) -> Result<(String, Vec<String
                     block.push_str("\t\t</structure>\n");
                 }
                 block.push_str("\t</DDTSource>\n");
-                current = insert_before_closing_root(&current, &block)?;
+                current = insert_root_child(&current, "DDTSource", &block)?;
                 changes.push(format!("Added DDT `{name}`"));
             }
             DdtEditOp::Delete { name, force } => {
@@ -681,7 +655,7 @@ pub fn apply_section_ops(xml: &str, ops: &[SectionEditOp]) -> Result<(String, Ve
                     "\t\t<{source_tag}>{}</{source_tag}>\n\t</program>\n",
                     xml_escape_text(source)
                 ));
-                current = insert_before_closing_root(&current, &prog)?;
+                current = insert_root_child(&current, "program", &prog)?;
                 current = ensure_task_section_desc(&current, &task_up, name)?;
                 changes.push(format!(
                     "Added {lang_up} section `{name}` in task {task_up}"
@@ -763,7 +737,7 @@ pub fn apply_anim_table_ops(xml: &str, ops: &[AnimTableEditOp]) -> Result<(Strin
                 }
                 let block =
                     render_anim_table_xml(name, None, comment.as_deref(), elements, &[], &proj)?;
-                current = insert_before_closing_root(&current, &block)?;
+                current = insert_root_child(&current, "animationTable", &block)?;
                 changes.push(format!(
                     "Added animation table `{name}` ({} element(s))",
                     elements.len()
@@ -912,6 +886,11 @@ pub fn apply_screen_ops(xml: &str, ops: &[ScreenEditOp]) -> Result<(String, Vec<
             ScreenEditOp::ReplaceText { screen, from, to } => {
                 if from.is_empty() {
                     return Err(Error::invalid("`from` text cannot be empty"));
+                }
+                if to.contains('|') {
+                    return Err(Error::invalid(
+                        "`to` text cannot contain `|` (it is the object description field delimiter)",
+                    ));
                 }
                 let target_screen = resolve_optional_screen(&proj, screen.as_deref())?;
                 let (next_xml, count) =
@@ -1067,7 +1046,207 @@ pub fn export_variables_csv(doc: &ProjectDoc) -> String {
     out
 }
 
-/// Parses CSV rows (`Name,Type,Address,InitialValue,Constant,Comment` or semicolon-separated) into `VariableEditOp`s.
+/// One CSV record with the 1-based line number where it starts.
+struct CsvRecord {
+    line: usize,
+    cells: Vec<String>,
+}
+
+/// Picks the file-level delimiter from the first non-blank, non-comment physical line
+/// (separators inside quotes are ignored): `;` wins only if it is more frequent than `,`.
+fn detect_csv_delimiter(text: &str) -> char {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let (mut commas, mut semis, mut in_quotes) = (0usize, 0usize, false);
+        for c in t.chars() {
+            match c {
+                '"' => in_quotes = !in_quotes,
+                ',' if !in_quotes => commas += 1,
+                ';' if !in_quotes => semis += 1,
+                _ => {}
+            }
+        }
+        return if semis > commas { ';' } else { ',' };
+    }
+    ','
+}
+
+/// RFC 4180 record parser: quoted fields may contain delimiters, doubled quotes and line breaks.
+/// Blank records and records starting with an unquoted `#` are skipped.
+fn parse_csv_records(text: &str, sep: char) -> Result<Vec<CsvRecord>> {
+    let mut records = Vec::new();
+    let mut cells: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut field_quoted = false;
+    let mut in_quotes = false;
+    let mut line = 1usize;
+    let mut record_line = 1usize;
+    let mut chars = text.chars().peekable();
+
+    let finish_record = |cells: &mut Vec<String>,
+                         cur: &mut String,
+                         field_quoted: &mut bool,
+                         record_line: usize,
+                         records: &mut Vec<CsvRecord>| {
+        cells.push(std::mem::take(cur));
+        let blank = cells.len() == 1 && !*field_quoted && cells[0].trim().is_empty();
+        *field_quoted = false;
+        let taken = std::mem::take(cells);
+        if !blank {
+            records.push(CsvRecord {
+                line: record_line,
+                cells: taken.into_iter().map(|c| c.trim().to_owned()).collect(),
+            });
+        }
+    };
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    cur.push('"');
+                    chars.next();
+                }
+                '"' => in_quotes = false,
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\n' => {
+                    line += 1;
+                    cur.push('\n');
+                }
+                _ => cur.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if cur.trim().is_empty() && !field_quoted => {
+                cur.clear();
+                in_quotes = true;
+                field_quoted = true;
+            }
+            '#' if cells.is_empty() && cur.is_empty() && !field_quoted => {
+                // Comment record: skip to end of line.
+                while let Some(&n) = chars.peek() {
+                    if n == '\n' || n == '\r' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            c if c == sep => {
+                cells.push(std::mem::take(&mut cur));
+                field_quoted = false;
+            }
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                finish_record(
+                    &mut cells,
+                    &mut cur,
+                    &mut field_quoted,
+                    record_line,
+                    &mut records,
+                );
+                line += 1;
+                record_line = line;
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_quotes {
+        return Err(Error::invalid(format!(
+            "CSV record starting at line {record_line} has an unterminated quoted field"
+        )));
+    }
+    if !cells.is_empty() || !cur.is_empty() || field_quoted {
+        finish_record(
+            &mut cells,
+            &mut cur,
+            &mut field_quoted,
+            record_line,
+            &mut records,
+        );
+    }
+    Ok(records)
+}
+
+#[derive(Clone, Copy)]
+struct CsvLayout {
+    name: usize,
+    type_name: Option<usize>,
+    address: Option<usize>,
+    init: Option<usize>,
+    constant: Option<usize>,
+    comment: Option<usize>,
+}
+
+impl CsvLayout {
+    const POSITIONAL: CsvLayout = CsvLayout {
+        name: 0,
+        type_name: Some(1),
+        address: Some(2),
+        init: Some(3),
+        constant: Some(4),
+        comment: Some(5),
+    };
+
+    /// Maps a header row by column names; `None` unless every header cell is a known column.
+    fn from_header(cells: &[String]) -> Option<CsvLayout> {
+        let mut layout = CsvLayout {
+            name: usize::MAX,
+            type_name: None,
+            address: None,
+            init: None,
+            constant: None,
+            comment: None,
+        };
+        for (i, cell) in cells.iter().enumerate() {
+            let key: String = cell
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            match key.as_str() {
+                "name" | "variable" | "variablename" => layout.name = i,
+                "type" | "typename" | "datatype" => layout.type_name = Some(i),
+                "address" | "topologicaladdress" | "topoaddress" => layout.address = Some(i),
+                "initialvalue" | "initvalue" | "init" | "initial" | "value" => {
+                    layout.init = Some(i)
+                }
+                "constant" | "isconstant" | "const" => layout.constant = Some(i),
+                "comment" | "description" => layout.comment = Some(i),
+                _ => return None,
+            }
+        }
+        (layout.name != usize::MAX).then_some(layout)
+    }
+}
+
+fn is_csv_header(cells: &[String]) -> bool {
+    cells
+        .first()
+        .is_some_and(|h| h.eq_ignore_ascii_case("name") || h.eq_ignore_ascii_case("variable"))
+}
+
+fn csv_truthy(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "-1" | "true" | "yes" | "y" | "x"
+    )
+}
+
+/// Parses CSV rows (`Name,Type,Address,InitialValue,Constant,Comment`, comma- or semicolon-separated,
+/// RFC 4180 quoting) into `VariableEditOp`s.
+///
+/// * The delimiter is detected once for the whole file.
+/// * A header row naming known columns (`Name,Comment`, ...) selects/reorders columns; otherwise the
+///   default column order is used.
+/// * For existing variables (`replace_existing`), columns that are absent from the CSV or the row are
+///   left untouched (`None`); a present-but-empty cell clears the field.
+/// * Duplicate variable names inside one CSV are rejected.
 pub fn parse_variables_csv(
     csv_text: &str,
     existing_doc: &ProjectDoc,
@@ -1078,73 +1257,66 @@ pub fn parse_variables_csv(
         .iter()
         .map(|v| v.name.to_ascii_uppercase())
         .collect();
+    let text = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
+    let sep = detect_csv_delimiter(text);
+    let records = parse_csv_records(text, sep)?;
+
     let mut ops = Vec::new();
-    let mut first = true;
-    for (line_no, raw_line) in csv_text.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut layout = CsvLayout::POSITIONAL;
+    for (idx, rec) in records.iter().enumerate() {
+        if idx == 0 && is_csv_header(&rec.cells) {
+            if let Some(l) = CsvLayout::from_header(&rec.cells) {
+                layout = l;
+            }
             continue;
         }
-        let sep = if line.contains(';') && !line.contains(',') {
-            ';'
-        } else {
-            ','
+        let cell = |col: Option<usize>| -> Option<&str> {
+            col.and_then(|i| rec.cells.get(i)).map(String::as_str)
         };
-        let cols = split_csv_line(line, sep);
-        if first {
-            first = false;
-            if cols.first().is_some_and(|h| {
-                h.eq_ignore_ascii_case("name") || h.eq_ignore_ascii_case("variable")
-            }) {
-                continue;
-            }
-        }
-        if cols.len() < 2 {
+        let name = cell(Some(layout.name)).unwrap_or_default().to_owned();
+        if name.is_empty() {
             return Err(Error::invalid(format!(
                 "CSV line {} requires at least Name and Type columns",
-                line_no + 1
+                rec.line
             )));
         }
-        let name = cols[0].trim().to_owned();
-        let type_name = cols[1].trim().to_owned();
-        let address = cols
-            .get(2)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let init = cols
-            .get(3)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let is_const = cols
-            .get(4)
-            .is_some_and(|s| matches!(s.trim(), "1" | "-1" | "true" | "TRUE" | "yes"));
-        let comment = cols
-            .get(5)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        if !seen.insert(name.to_ascii_uppercase()) {
+            return Err(Error::invalid(format!(
+                "CSV line {}: duplicate variable `{name}` (names must be unique within the file)",
+                rec.line
+            )));
+        }
+        let non_empty = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_owned);
+        let clearable = |s: Option<&str>| s.map(|s| (!s.is_empty()).then(|| s.to_owned()));
 
         if existing_upper.contains(&name.to_ascii_uppercase()) {
             if replace_existing {
                 ops.push(VariableEditOp::Set {
                     name,
-                    type_name: Some(type_name),
-                    address: Some(address),
-                    comment: Some(comment),
-                    initial_value: Some(init),
-                    is_constant: Some(is_const),
+                    type_name: non_empty(cell(layout.type_name)),
+                    address: clearable(cell(layout.address)),
+                    comment: clearable(cell(layout.comment)),
+                    initial_value: clearable(cell(layout.init)),
+                    is_constant: cell(layout.constant)
+                        .filter(|s| !s.is_empty())
+                        .map(csv_truthy),
                 });
             }
         } else {
+            let Some(type_name) = non_empty(cell(layout.type_name)) else {
+                return Err(Error::invalid(format!(
+                    "CSV line {} requires at least Name and Type columns (new variable `{name}` has no Type)",
+                    rec.line
+                )));
+            };
             ops.push(VariableEditOp::Add {
                 name,
                 type_name,
-                address,
-                comment,
-                initial_value: init,
-                is_constant: is_const,
+                address: non_empty(cell(layout.address)),
+                comment: non_empty(cell(layout.comment)),
+                initial_value: non_empty(cell(layout.init)),
+                is_constant: cell(layout.constant).is_some_and(csv_truthy),
                 attributes: BTreeMap::new(),
             });
         }
@@ -1160,36 +1332,55 @@ fn csv_field(s: &str) -> String {
     }
 }
 
-fn split_csv_line(line: &str, sep: char) -> Vec<String> {
-    let mut cols = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    cur.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(c);
-            }
-        } else if c == '"' {
-            in_quotes = true;
-        } else if c == sep {
-            cols.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(c);
-        }
+/// Writes `bytes` to `path` and flushes them to stable storage.
+fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let werr = |e: std::io::Error| {
+        Error::new(
+            "file_error",
+            format!("Could not write temporary file {}: {e}", path.display()),
+        )
+    };
+    let mut file = std::fs::File::create(path).map_err(werr)?;
+    file.write_all(bytes).map_err(werr)?;
+    file.sync_all().map_err(werr)
+}
+
+/// Atomically replaces `to` with `from` (same directory). Never falls back to a non-atomic copy.
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::PCWSTR;
+
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (src, dst) = (wide(from), wide(to));
+    // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src.as_ptr()),
+            PCWSTR(dst.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
     }
-    cols.push(cur);
-    cols
+    .map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 /// Atomically writes XML (or repacked `.ZEF` preserving extra DTM/FDT entries), verifies roundtrip parse, and renames.
+///
+/// Text is always written as UTF-8; a non-UTF-8 `encoding="..."` in the XML declaration is rewritten
+/// to `UTF-8` so the saved file matches its bytes.
 pub fn write_exchange_atomic(
     source_path: &Path,
     dest_path: &Path,
@@ -1225,15 +1416,11 @@ pub fn write_exchange_atomic(
         .is_some_and(|e| e.eq_ignore_ascii_case("zef"))
         || (dest_path == source_path && from_zef);
 
+    let xml_text = normalize_xml_prolog_to_utf8(new_xml);
     let write_res = if dest_is_zef {
-        write_zef_file(source_path, &tmp_path, new_xml, from_zef, zef_xml_entry)
+        write_zef_file(source_path, &tmp_path, &xml_text, from_zef, zef_xml_entry)
     } else {
-        std::fs::write(&tmp_path, new_xml.as_bytes()).map_err(|e| {
-            Error::new(
-                "file_error",
-                format!("Could not write temporary file {}: {e}", tmp_path.display()),
-            )
-        })
+        write_file_synced(&tmp_path, xml_text.as_bytes())
     };
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1249,30 +1436,16 @@ pub fn write_exchange_atomic(
         ));
     }
 
-    // On Windows std::fs::rename fails if target exists; remove target only after tmp verified.
-    if dest_path.exists() {
-        if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
-            // Fallback: copy + replace safely
-            let copy_res = std::fs::copy(&tmp_path, dest_path);
-            let _ = std::fs::remove_file(&tmp_path);
-            copy_res.map_err(|e2| {
-                Error::new(
-                    "file_error",
-                    format!(
-                        "Could not replace {} ({e}; fallback failed: {e2})",
-                        dest_path.display()
-                    ),
-                )
-            })?;
-        }
-    } else {
-        std::fs::rename(&tmp_path, dest_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            Error::new(
-                "file_error",
-                format!("Could not rename to {}: {e}", dest_path.display()),
-            )
-        })?;
+    // Atomic replace; on failure the original destination is left intact.
+    if let Err(e) = replace_file(&tmp_path, dest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::new(
+            "file_error",
+            format!(
+                "Could not replace {} (original left untouched): {e}",
+                dest_path.display()
+            ),
+        ));
     }
 
     Ok(())
@@ -1285,6 +1458,9 @@ fn write_zef_file(
     from_zef: bool,
     zef_xml_entry: Option<&str>,
 ) -> Result<()> {
+    let zerr = |what: &str, e: &dyn std::fmt::Display| {
+        Error::new("file_error", format!("ZEF {what} error: {e}"))
+    };
     let file = std::fs::File::create(tmp_path).map_err(|e| {
         Error::new(
             "file_error",
@@ -1296,79 +1472,228 @@ fn write_zef_file(
         .compression_method(zip::CompressionMethod::Deflated);
 
     let xml_name = zef_xml_entry.unwrap_or("unitpro.xef");
+    validate_zef_entry_name(xml_name)?;
     writer
         .start_file(xml_name, opts)
-        .map_err(|e| Error::new("file_error", format!("ZEF write error: {e}")))?;
+        .map_err(|e| zerr("write", &e))?;
     writer
         .write_all(new_xml.as_bytes())
-        .map_err(|e| Error::new("file_error", format!("ZEF write error: {e}")))?;
+        .map_err(|e| zerr("write", &e))?;
 
-    if from_zef
-        && let Ok(src_bytes) = std::fs::read(source_path)
-        && let Ok(mut src_archive) = zip::ZipArchive::new(std::io::Cursor::new(src_bytes))
-    {
-        for i in 0..src_archive.len() {
-            if let Ok(mut entry) = src_archive.by_index(i) {
-                if entry.name() == xml_name {
-                    continue;
-                }
-                let name = entry.name().to_owned();
-                let mut buf = Vec::new();
-                if entry.read_to_end(&mut buf).is_ok() {
-                    writer
-                        .start_file(&name, opts)
-                        .map_err(|e| Error::new("file_error", format!("ZEF copy error: {e}")))?;
-                    writer
-                        .write_all(&buf)
-                        .map_err(|e| Error::new("file_error", format!("ZEF copy error: {e}")))?;
-                }
+    if from_zef {
+        // Stream-copy every other entry (DTM/FDT binaries, ...) without decompressing it.
+        let src = std::fs::File::open(source_path).map_err(|e| {
+            Error::new(
+                "file_error",
+                format!(
+                    "Could not re-open source archive {} to preserve extra entries: {e}",
+                    source_path.display()
+                ),
+            )
+        })?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::new(src)).map_err(|e| {
+            Error::new(
+                "file_error",
+                format!(
+                    "Could not read source archive {} to preserve extra entries: {e}",
+                    source_path.display()
+                ),
+            )
+        })?;
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index_raw(i)
+                .map_err(|e| zerr(&format!("read entry #{i}"), &e))?;
+            let name = entry.name().to_owned();
+            validate_zef_entry_name(&name)?;
+            if name == xml_name {
+                continue;
             }
+            writer
+                .raw_copy_file(entry)
+                .map_err(|e| zerr(&format!("copy `{name}`"), &e))?;
         }
     }
 
-    writer
-        .finish()
-        .map_err(|e| Error::new("file_error", format!("ZEF finalize error: {e}")))?;
+    let file = writer.finish().map_err(|e| zerr("finalize", &e))?;
+    file.sync_all().map_err(|e| zerr("sync", &e))?;
     Ok(())
 }
 
 // ---------- Low-level structural XML splice helpers ----------
 
-fn insert_into_data_block(xml: &str, snippet: &str) -> Result<String> {
-    let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+fn parse_doc(xml: &str) -> Result<roxmltree::Document<'_>> {
+    roxmltree::Document::parse(xml)
+        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))
+}
+
+/// Converts `\n` in an inserted snippet to `\r\n` when the target document uses CRLF line endings.
+fn fit_eol(xml: &str, text: &str) -> String {
+    if xml.contains("\r\n") {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn splice(xml: &str, range: Range<usize>, text: &str) -> String {
+    let mut out = String::with_capacity(xml.len() + text.len());
+    out.push_str(&xml[..range.start]);
+    out.push_str(text);
+    out.push_str(&xml[range.end..]);
+    out
+}
+
+/// Extends `range` backwards over the indentation and the preceding line break so removing the
+/// node does not leave a blank line behind.
+fn expand_removal(xml: &str, range: &Range<usize>) -> Range<usize> {
+    let b = xml.as_bytes();
+    let mut s = range.start;
+    while s > 0 && (b[s - 1] == b' ' || b[s - 1] == b'\t') {
+        s -= 1;
+    }
+    if s > 0 && b[s - 1] == b'\n' {
+        s -= 1;
+        if s > 0 && b[s - 1] == b'\r' {
+            s -= 1;
+        }
+    }
+    s..range.end
+}
+
+fn line_indent(xml: &str, pos: usize) -> &str {
+    let b = xml.as_bytes();
+    let mut s = pos;
+    while s > 0 && (b[s - 1] == b' ' || b[s - 1] == b'\t') {
+        s -= 1;
+    }
+    &xml[s..pos]
+}
+
+fn trim_snippet(s: &str) -> &str {
+    s.trim_matches(['\t', ' ', '\n', '\r'])
+}
+
+/// Builds the edit that appends `child` as the last content of `node`, expanding a self-closing
+/// tag (`<a b="c"/>` -> `<a b="c">child</a>`) while preserving its attributes.
+fn append_child_edit(
+    xml: &str,
+    node: roxmltree::Node,
+    child: &str,
+    indent: &str,
+) -> (Range<usize>, String) {
+    let r = node.range();
+    let tag_text = &xml[r.clone()];
+    let body = trim_snippet(child);
+    let b = xml.as_bytes();
+    if tag_text.ends_with("/>") {
+        let mut s = r.end - 2;
+        while s > r.start && b[s - 1].is_ascii_whitespace() {
+            s -= 1;
+        }
+        let rest = &tag_text[1..];
+        let qlen = rest
+            .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .unwrap_or(rest.len());
+        let qname = &rest[..qlen];
+        let text = format!(">\n{indent}\t{body}\n{indent}</{qname}>");
+        (s..r.end, fit_eol(xml, &text))
+    } else {
+        let close = r.start + tag_text.rfind("</").unwrap_or(tag_text.len());
+        let mut s = close;
+        while s > r.start && b[s - 1].is_ascii_whitespace() {
+            s -= 1;
+        }
+        let text = format!("\n{indent}\t{body}");
+        (s..s, fit_eol(xml, &text))
+    }
+}
+
+/// Canonical order of the direct children of `<FEFExchangeFile>` used for first-time insertion.
+const ROOT_ORDER: &[&str] = &[
+    "fileHeader",
+    "contentHeader",
+    "commParameters",
+    "IOConf",
+    "comm",
+    "logicConf",
+    "dataBlock",
+    "DDTSource",
+    "FBSource",
+    "EFBSource",
+    "EFSource",
+    "Motion",
+    "program",
+    "SFCProgram",
+    "LL984Program",
+    "animationTable",
+    "IOScreen",
+    "Documentation",
+    "settings",
+    "hyperLink",
+    "userDirectory",
+];
+
+/// Inserts `snippet` as a direct child of the root element at its schema-correct position:
+/// after the last sibling with the same tag, otherwise before the first sibling that must follow it
+/// (or after the last one that must precede it). Self-closing / empty roots are expanded.
+fn insert_root_child(xml: &str, tag: &str, snippet: &str) -> Result<String> {
+    let doc = parse_doc(xml)?;
     let root = doc.root_element();
-    if let Some(db) = root
+    let rank = |n: &str| ROOT_ORDER.iter().position(|t| *t == n);
+    let new_rank = rank(tag).unwrap_or(ROOT_ORDER.len());
+    let body = trim_snippet(snippet);
+    let kids: Vec<roxmltree::Node> = root.children().filter(|c| c.is_element()).collect();
+
+    let after = |n: &roxmltree::Node| -> (Range<usize>, String) {
+        let end = n.range().end;
+        (end..end, fit_eol(xml, &format!("\n\t{body}")))
+    };
+    let before = |n: &roxmltree::Node| -> (Range<usize>, String) {
+        let start = n.range().start;
+        (start..start, fit_eol(xml, &format!("{body}\n\t")))
+    };
+
+    let (range, text) = if let Some(same) = kids.iter().rev().find(|k| k.tag_name().name() == tag) {
+        after(same)
+    } else {
+        let last_before = kids
+            .iter()
+            .rev()
+            .find(|k| rank(k.tag_name().name()).is_some_and(|r| r < new_rank));
+        let first_after = kids
+            .iter()
+            .find(|k| rank(k.tag_name().name()).is_some_and(|r| r > new_rank));
+        match (last_before, first_after) {
+            (Some(l), Some(f)) if f.range().start > l.range().start => before(f),
+            (None, Some(f)) => before(f),
+            (Some(l), _) => after(l),
+            (None, None) => append_child_edit(xml, root, body, ""),
+        }
+    };
+    Ok(splice(xml, range, &text))
+}
+
+fn insert_into_data_block(xml: &str, snippet: &str) -> Result<String> {
+    let doc = parse_doc(xml)?;
+    if let Some(db) = doc
+        .root_element()
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "dataBlock")
     {
-        let range = db.range();
-        let slice = &xml[range.clone()];
-        if let Some(close_pos) = slice.rfind("</dataBlock>") {
-            let insert_at = range.start + close_pos;
-            let mut out = String::with_capacity(xml.len() + snippet.len());
-            out.push_str(&xml[..insert_at]);
-            out.push_str(snippet);
-            out.push_str(&xml[insert_at..]);
-            return Ok(out);
-        }
-        // Self-closing <dataBlock/>
-        let expanded = format!("<dataBlock>\n{snippet}\t</dataBlock>");
-        let mut out = String::with_capacity(xml.len() + expanded.len());
-        out.push_str(&xml[..range.start]);
-        out.push_str(&expanded);
-        out.push_str(&xml[range.end..]);
-        return Ok(out);
+        let indent = line_indent(xml, db.range().start);
+        let (range, text) = append_child_edit(xml, db, snippet, indent);
+        return Ok(splice(xml, range, &text));
     }
+    drop(doc);
     let block = format!("\t<dataBlock>\n{snippet}\t</dataBlock>\n");
-    insert_before_closing_root(xml, &block)
+    insert_root_child(xml, "dataBlock", &block)
 }
 
-fn replace_variable_node(xml: &str, name: &str, replacement: &str) -> Result<String> {
-    let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
-    let root = doc.root_element();
-    for db in root
+fn find_variable_range(xml: &str, name: &str) -> Result<Range<usize>> {
+    let doc = parse_doc(xml)?;
+    for db in doc
+        .root_element()
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "dataBlock")
     {
@@ -1379,12 +1704,7 @@ fn replace_variable_node(xml: &str, name: &str, replacement: &str) -> Result<Str
             if v.attribute("name")
                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
             {
-                let range = v.range();
-                let mut out = String::with_capacity(xml.len() + replacement.len());
-                out.push_str(&xml[..range.start]);
-                out.push_str(replacement.trim_end_matches('\n'));
-                out.push_str(&xml[range.end..]);
-                return Ok(out);
+                return Ok(v.range());
             }
         }
     }
@@ -1393,24 +1713,187 @@ fn replace_variable_node(xml: &str, name: &str, replacement: &str) -> Result<Str
     )))
 }
 
-fn insert_before_closing_root(xml: &str, snippet: &str) -> Result<String> {
-    let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+/// Field-level changes applied to a `<variables>` element. `None` means "leave untouched";
+/// `Some(None)` removes the attribute/child.
+#[derive(Default)]
+struct VarPatch<'a> {
+    name: Option<&'a str>,
+    type_name: Option<&'a str>,
+    address: Option<Option<&'a str>>,
+    comment: Option<Option<&'a str>>,
+    init: Option<Option<&'a str>>,
+    is_constant: Option<bool>,
+}
+
+fn patch_variable_node(xml: &str, name: &str, patch: &VarPatch) -> Result<String> {
+    let range = find_variable_range(xml, name)?;
+    let patched = patch_variable_snippet(&xml[range.clone()], patch)?;
+    Ok(splice(xml, range, &patched))
+}
+
+fn remove_variable_node(xml: &str, name: &str) -> Result<String> {
+    let range = find_variable_range(xml, name)?;
+    Ok(splice(xml, expand_removal(xml, &range), ""))
+}
+
+fn clone_variable_snippet(xml: &str, source: &str, patch: &VarPatch) -> Result<String> {
+    let range = find_variable_range(xml, source)?;
+    patch_variable_snippet(&xml[range], patch)
+}
+
+fn has_child(s: &str, tag: &str) -> Result<bool> {
+    let doc = parse_doc(s)?;
+    Ok(doc
+        .root_element()
+        .children()
+        .any(|c| c.is_element() && c.tag_name().name() == tag))
+}
+
+/// Patches a standalone `<variables ...>...</variables>` element textually so untouched
+/// attributes and children (`<instanceElementDesc>`, `<variableInit displayBase=...>`, unknown
+/// attributes/elements, comments) survive byte-for-byte.
+fn patch_variable_snippet(snippet: &str, patch: &VarPatch) -> Result<String> {
+    let mut s = snippet.to_owned();
+    if let Some(n) = patch.name {
+        s = set_attr_at(&s, None, "name", Some(n))?;
+    }
+    if let Some(t) = patch.type_name {
+        s = set_attr_at(&s, None, "typeName", Some(t))?;
+    }
+    if let Some(a) = patch.address {
+        s = set_attr_at(
+            &s,
+            None,
+            "topologicalAddress",
+            a.filter(|a| !a.trim().is_empty()),
+        )?;
+    }
+    if let Some(c) = patch.comment {
+        let xml = c.map(|c| format!("<comment>{}</comment>", xml_escape_text(c)));
+        s = set_child(&s, "comment", |_| true, xml)?;
+    }
+    if let Some(flag) = patch.is_constant {
+        let xml = flag.then(|| "<attribute name=\"IsConstant\" value=\"-1\"/>".to_owned());
+        s = set_child(
+            &s,
+            "attribute",
+            |n| n.attribute("name") == Some("IsConstant"),
+            xml,
+        )?;
+    }
+    if let Some(init) = patch.init {
+        match init {
+            Some(v) => {
+                if has_child(&s, "instanceElementDesc")? {
+                    return Err(Error::invalid(
+                        "Cannot set a scalar initial value on a variable that has \
+                         <instanceElementDesc> (structured/array) initialisation",
+                    ));
+                }
+                if has_child(&s, "variableInit")? {
+                    s = set_attr_at(&s, Some("variableInit"), "value", Some(v))?;
+                } else {
+                    let xml = format!("<variableInit value=\"{}\"/>", xml_escape_attr(v));
+                    s = set_child(&s, "variableInit", |_| true, Some(xml))?;
+                }
+            }
+            None => s = set_child(&s, "variableInit", |_| true, None)?,
+        }
+    }
+    Ok(s)
+}
+
+/// Sets, replaces or removes an attribute of the root element (or of its first `child_tag` child)
+/// of the standalone element text `s`, using exact byte ranges.
+fn set_attr_at(
+    s: &str,
+    child_tag: Option<&str>,
+    attr: &str,
+    value: Option<&str>,
+) -> Result<String> {
+    let doc = parse_doc(s)?;
     let root = doc.root_element();
-    let close_tag = format!("</{}>", root.tag_name().name());
-    let pos = xml
-        .rfind(&close_tag)
-        .ok_or_else(|| Error::new("invalid_xef", format!("Missing closing {close_tag}")))?;
-    let mut out = String::with_capacity(xml.len() + snippet.len());
-    out.push_str(&xml[..pos]);
-    out.push_str(snippet);
-    out.push_str(&xml[pos..]);
-    Ok(out)
+    let node = match child_tag {
+        None => Some(root),
+        Some(t) => root
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == t),
+    };
+    let Some(node) = node else {
+        return Ok(s.to_owned());
+    };
+    match (node.attribute_node(attr), value) {
+        (Some(a), Some(v)) => Ok(splice(s, a.range_value(), &xml_escape_attr(v))),
+        (Some(a), None) => {
+            let r = a.range();
+            let b = s.as_bytes();
+            let mut st = r.start;
+            while st > 0 && b[st - 1].is_ascii_whitespace() {
+                st -= 1;
+            }
+            Ok(splice(s, st..r.end, ""))
+        }
+        (None, Some(v)) => {
+            let start = node.range().start;
+            let rest = &s[start + 1..];
+            let qlen = rest
+                .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                .unwrap_or(rest.len());
+            let pos = start + 1 + qlen;
+            Ok(splice(
+                s,
+                pos..pos,
+                &format!(" {attr}=\"{}\"", xml_escape_attr(v)),
+            ))
+        }
+        (None, None) => Ok(s.to_owned()),
+    }
+}
+
+/// Replaces, removes or inserts (in `comment`, `attribute`, `variableInit`, other order) a direct
+/// child element of the standalone `<variables>` element text `s`.
+fn set_child<F: Fn(roxmltree::Node) -> bool>(
+    s: &str,
+    tag: &str,
+    matches: F,
+    new_xml: Option<String>,
+) -> Result<String> {
+    const ORDER: [&str; 3] = ["comment", "attribute", "variableInit"];
+    let doc = parse_doc(s)?;
+    let root = doc.root_element();
+    let existing = root
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == tag && matches(*c));
+    match (existing, new_xml) {
+        (Some(e), Some(x)) => Ok(splice(s, e.range(), &x)),
+        (Some(e), None) => Ok(splice(s, expand_removal(s, &e.range()), "")),
+        (None, None) => Ok(s.to_owned()),
+        (None, Some(x)) => {
+            let rank = |n: &str| ORDER.iter().position(|t| *t == n).unwrap_or(ORDER.len());
+            let new_rank = rank(tag);
+            let prev = root
+                .children()
+                .rfind(|c| c.is_element() && rank(c.tag_name().name()) <= new_rank);
+            if let Some(p) = prev {
+                let end = p.range().end;
+                Ok(splice(s, end..end, &fit_eol(s, &format!("\n\t\t\t{x}"))))
+            } else if let Some(first) = root.children().find(|c| c.is_element()) {
+                let start = first.range().start;
+                Ok(splice(
+                    s,
+                    start..start,
+                    &fit_eol(s, &format!("{x}\n\t\t\t")),
+                ))
+            } else {
+                let (range, text) = append_child_edit(s, root, &x, "\t\t");
+                Ok(splice(s, range, &text))
+            }
+        }
+    }
 }
 
 fn remove_root_child_by_attr(xml: &str, tag: &str, attr: &str, expected: &str) -> Result<String> {
-    let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+    let doc = parse_doc(xml)?;
     let root = doc.root_element();
     for child in root
         .children()
@@ -1420,11 +1903,7 @@ fn remove_root_child_by_attr(xml: &str, tag: &str, attr: &str, expected: &str) -
             .attribute(attr)
             .is_some_and(|v| v.eq_ignore_ascii_case(expected))
         {
-            let r = child.range();
-            let mut out = String::with_capacity(xml.len());
-            out.push_str(&xml[..r.start]);
-            out.push_str(&xml[r.end..]);
-            return Ok(out);
+            return Ok(splice(xml, expand_removal(xml, &child.range()), ""));
         }
     }
     Err(Error::invalid(format!(
@@ -1433,8 +1912,7 @@ fn remove_root_child_by_attr(xml: &str, tag: &str, attr: &str, expected: &str) -
 }
 
 fn ensure_task_section_desc(xml: &str, task: &str, section: &str) -> Result<String> {
-    let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+    let doc = parse_doc(xml)?;
     let root = doc.root_element();
     for node in root.descendants().filter(|n| n.is_element()) {
         if node.tag_name().name() == "taskDesc"
@@ -1451,20 +1929,10 @@ fn ensure_task_section_desc(xml: &str, task: &str, section: &str) -> Result<Stri
             if already {
                 return Ok(xml.to_owned());
             }
-            let r = node.range();
-            let slice = &xml[r.clone()];
-            let desc = format!(
-                "\t\t\t<sectionDesc name=\"{}\"/>\n",
-                xml_escape_attr(section)
-            );
-            if let Some(close) = slice.rfind("</taskDesc>") {
-                let pos = r.start + close;
-                let mut out = String::with_capacity(xml.len() + desc.len());
-                out.push_str(&xml[..pos]);
-                out.push_str(&desc);
-                out.push_str(&xml[pos..]);
-                return Ok(out);
-            }
+            let desc = format!("<sectionDesc name=\"{}\"/>", xml_escape_attr(section));
+            let indent = line_indent(xml, node.range().start);
+            let (range, text) = append_child_edit(xml, node, &desc, indent);
+            return Ok(splice(xml, range, &text));
         }
     }
     Ok(xml.to_owned())
@@ -1531,11 +1999,7 @@ fn remove_section_node(xml: &str, section_name: &str) -> Result<String> {
                     .is_some_and(|n| n.eq_ignore_ascii_case(section_name))
         });
         if matches {
-            let r = prog.range();
-            let mut out = String::with_capacity(xml.len());
-            out.push_str(&xml[..r.start]);
-            out.push_str(&xml[r.end..]);
-            return Ok(out);
+            return Ok(splice(xml, expand_removal(xml, &prog.range()), ""));
         }
     }
     Err(Error::invalid(format!(
@@ -1546,7 +2010,7 @@ fn remove_section_node(xml: &str, section_name: &str) -> Result<String> {
 fn remove_task_section_desc(xml: &str, section_name: &str) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
-    let mut ranges: Vec<std::ops::Range<usize>> = doc
+    let ranges: Vec<Range<usize>> = doc
         .root_element()
         .descendants()
         .filter(|n| {
@@ -1557,71 +2021,241 @@ fn remove_task_section_desc(xml: &str, section_name: &str) -> Result<String> {
         })
         .map(|n| n.range())
         .collect();
-    ranges.sort_by_key(|r| std::cmp::Reverse(r.start));
-    let mut out = xml.to_owned();
-    for r in ranges {
-        out.replace_range(r, "");
+    let edits: Vec<(Range<usize>, String)> = ranges
+        .iter()
+        .map(|r| (expand_removal(xml, r), String::new()))
+        .collect();
+    Ok(apply_edits(xml, edits))
+}
+
+/// Attributes holding global-variable references, per element tag.
+fn reference_attrs_for(tag: &str) -> &'static [&'static str] {
+    match tag {
+        "inputVariable" | "outputVariable" => &["effectiveParameter"],
+        "contact" => &["contactVariableName"],
+        "coil" => &["coilVariableName"],
+        "elementDescription" | "varAnim" | "varPilot" => &["name"],
+        "FFBBlock" => &["instanceName"],
+        "linkSource" | "linkDestination" => &["parentObjectName"],
+        _ => &[],
     }
-    Ok(out)
 }
 
 /// Rewrites identifier references inside `<STSource>`, `<ILSource>`, FBD/LD attributes,
-/// animation tables, and `<IOScreen>` variable bindings.
+/// animation tables, and `<IOScreen>` variable bindings. Content of `<FBSource>` (DFB definitions)
+/// is skipped because DFB locals/parameters live in their own scope.
 fn rewrite_variable_references(xml: &str, old_name: &str, new_name: &str) -> Result<String> {
-    let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
-    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let doc = parse_doc(xml)?;
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
 
     for node in doc.root_element().descendants().filter(|n| n.is_element()) {
-        match node.tag_name().name() {
+        if node
+            .ancestors()
+            .any(|a| a.is_element() && a.tag_name().name() == "FBSource")
+        {
+            continue;
+        }
+        let tag = node.tag_name().name();
+        match tag {
             "STSource" | "ILSource" | "expression" | "statement" => {
-                if let Some(text) = node.text() {
-                    let replaced = replace_ident_case_insensitive(text, old_name, new_name);
-                    if replaced != text {
-                        let tag = node.tag_name().name();
-                        edits.push((
-                            node.range(),
-                            format!("<{tag}>{}</{tag}>", xml_escape_text(&replaced)),
-                        ));
+                // Rewrite only the element content (raw text, CDATA sections and everything after
+                // XML comments) so the open/close tags and attributes stay byte-identical.
+                if let Some(content) = element_content_range(xml, node) {
+                    let raw = &xml[content.clone()];
+                    let rewritten = rewrite_raw_content(raw, &|text| {
+                        replace_ident_case_insensitive(text, old_name, new_name)
+                    });
+                    if rewritten != raw {
+                        edits.push((content, rewritten));
                     }
                 }
             }
-            "inputVariable" | "outputVariable" | "contact" | "coil" | "elementDescription"
-            | "varAnim" | "varPilot" => {
-                let slice = &xml[node.range()];
-                let mut updated = slice.to_owned();
-                for attr in [
-                    "effectiveParameter",
-                    "contactVariableName",
-                    "coilVariableName",
-                    "name",
-                ] {
-                    if let Some(val) = node.attribute(attr) {
-                        let replaced = replace_ident_case_insensitive(val, old_name, new_name);
-                        if replaced != val {
-                            let from = format!("{attr}=\"{}\"", xml_escape_attr(val));
-                            let to = format!("{attr}=\"{}\"", xml_escape_attr(&replaced));
-                            updated = updated.replacen(&from, &to, 1);
-                        }
+            _ => {
+                for attr_name in reference_attrs_for(tag) {
+                    let Some(attr) = node.attribute_node(*attr_name) else {
+                        continue;
+                    };
+                    let val = attr.value();
+                    let replaced = replace_ident_case_insensitive(val, old_name, new_name);
+                    if replaced != val {
+                        edits.push((attr.range_value(), xml_escape_attr(&replaced)));
                     }
                 }
-                if updated != slice {
-                    edits.push((node.range(), updated));
-                }
             }
-            _ => {}
         }
     }
 
+    Ok(apply_edits(xml, edits))
+}
+
+/// Byte range between the end of the start tag and the start of the end tag (`None` for
+/// self-closing elements).
+fn element_content_range(xml: &str, node: roxmltree::Node) -> Option<Range<usize>> {
+    let r = node.range();
+    let tag_text = &xml[r.clone()];
+    if tag_text.ends_with("/>") {
+        return None;
+    }
+    let search_from = node
+        .attributes()
+        .map(|a| a.range().end)
+        .max()
+        .unwrap_or_else(|| {
+            let rest = &tag_text[1..];
+            r.start
+                + 1
+                + rest
+                    .find(|c: char| c.is_whitespace() || c == '>')
+                    .unwrap_or(rest.len())
+        });
+    let open_end = search_from + xml[search_from..r.end].find('>')? + 1;
+    let close_start = r.start + tag_text.rfind("</")?;
+    (open_end <= close_start).then_some(open_end..close_start)
+}
+
+fn decode_xml_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let decoded = rest.find(';').and_then(|end| {
+            let ent = &rest[1..end];
+            let ch = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => ent.strip_prefix('#').and_then(|n| {
+                    let code = match n.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                        None => n.parse::<u32>().ok(),
+                    };
+                    code.and_then(char::from_u32)
+                }),
+            };
+            ch.map(|c| (c, end + 1))
+        });
+        match decoded {
+            Some((c, consumed)) => {
+                out.push(c);
+                rest = &rest[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Applies `f` to the text of raw element content, segment by segment: character data is
+/// entity-decoded, rewritten and re-escaped (only when changed), CDATA sections are rewritten
+/// verbatim, and XML comments / processing instructions are copied untouched.
+fn rewrite_raw_content(raw: &str, f: &dyn Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let text_segment = |seg: &str, out: &mut String| {
+        let decoded = decode_xml_entities(seg);
+        let replaced = f(&decoded);
+        if replaced == decoded {
+            out.push_str(seg);
+        } else {
+            out.push_str(&xml_escape_text(&replaced));
+        }
+    };
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            text_segment(rest, &mut out);
+            break;
+        };
+        text_segment(&rest[..lt], &mut out);
+        rest = &rest[lt..];
+        let (open, close) = if rest.starts_with("<!--") {
+            ("<!--", "-->")
+        } else if rest.starts_with("<![CDATA[") {
+            ("<![CDATA[", "]]>")
+        } else if rest.starts_with("<?") {
+            ("<?", "?>")
+        } else {
+            // Unexpected child element: leave the remainder untouched.
+            out.push_str(rest);
+            break;
+        };
+        let body_start = open.len();
+        let Some(end_rel) = rest[body_start..].find(close) else {
+            out.push_str(rest);
+            break;
+        };
+        let body_end = body_start + end_rel;
+        out.push_str(open);
+        if open == "<![CDATA[" {
+            out.push_str(&f(&rest[body_start..body_end]));
+        } else {
+            out.push_str(&rest[body_start..body_end]);
+        }
+        out.push_str(close);
+        rest = &rest[body_end + close.len()..];
+    }
+    out
+}
+
+/// Applies non-overlapping `(range, replacement)` edits (in any order) to `xml`.
+fn apply_edits(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
     let mut out = xml.to_owned();
     for (r, repl) in edits {
         out.replace_range(r, &repl);
     }
-    Ok(out)
+    out
 }
 
-/// Replaces whole-word identifier occurrences (case-insensitive) while respecting ST comments and strings.
+fn prev_non_ws(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i > 0 {
+        i -= 1;
+        if !bytes[i].is_ascii_whitespace() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn next_non_ws(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_whitespace() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `rec.Field` / `rec . Field` (but not the `..` of an array range such as `0..Size`).
+fn is_field_access(bytes: &[u8], start: usize) -> bool {
+    match prev_non_ws(bytes, start) {
+        Some(p) if bytes[p] == b'.' => !(p > 0 && bytes[p - 1] == b'.'),
+        _ => false,
+    }
+}
+
+/// Formal parameter in a call: `FB(Name := x)`, `FB(a, Name := x)` or `FB(Name => y)`.
+fn is_formal_parameter(bytes: &[u8], start: usize, end: usize) -> bool {
+    let Some(n) = next_non_ws(bytes, end) else {
+        return false;
+    };
+    let arrow = bytes[n] == b'=' && bytes.get(n + 1) == Some(&b'>');
+    let assign = bytes[n] == b':' && bytes.get(n + 1) == Some(&b'=');
+    if !(arrow || assign) {
+        return false;
+    }
+    prev_non_ws(bytes, start).is_some_and(|p| bytes[p] == b'(' || bytes[p] == b',')
+}
+
+/// Replaces whole-word identifier occurrences (case-insensitive) while respecting ST comments and
+/// strings, record field accesses (`s.Name`, `s . Name`) and call formal parameters (`Name :=`).
 fn replace_ident_case_insensitive(src: &str, old: &str, new_name: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
@@ -1673,17 +2307,19 @@ fn replace_ident_case_insensitive(src: &str, old: &str, new_name: &str) -> Strin
                 }
                 i += 1;
             }
-            out.push_str(&src[start..i]);
+            out.push_str(&src[start..i.min(len)]);
             continue;
         }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let prev_is_dot = i > 0 && bytes[i - 1] == b'.';
             let start = i;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let tok = &src[start..i];
-            if !prev_is_dot && tok.eq_ignore_ascii_case(old) {
+            if tok.eq_ignore_ascii_case(old)
+                && !is_field_access(bytes, start)
+                && !is_formal_parameter(bytes, start, i)
+            {
                 out.push_str(new_name);
             } else {
                 out.push_str(tok);
