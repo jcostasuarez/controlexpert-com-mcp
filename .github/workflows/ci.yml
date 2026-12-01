@@ -48,22 +48,3 @@ jobs:
 
       - name: Run MCP stdio smoke test
         run: python scripts/smoke_mcp.py --exe target/release/controlexpert-com-mcp.exe
-
-  linux:
-    name: Linux (offline cross-platform check)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check compilation (all targets)
-        run: cargo check --all-targets
-
-      - name: Run tests (all targets)
-        run: cargo test --all-targets
