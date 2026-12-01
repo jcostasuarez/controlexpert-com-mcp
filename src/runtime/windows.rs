@@ -8,16 +8,22 @@ use ::windows::{
     Win32::{
         Foundation::{
             DISP_E_EXCEPTION, DISP_E_PARAMNOTFOUND, DISP_E_TYPEMISMATCH, E_NOINTERFACE, E_POINTER,
-            S_OK,
+            ERROR_SUCCESS, S_OK,
         },
         Media::{
             Audio::{CoRegisterMessageFilter, IMessageFilter, IMessageFilter_Vtbl},
             HTASK,
         },
-        Storage::FileSystem::{
-            GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+        System::{
+            Com::*,
+            Ole::*,
+            Registry::{
+                HKEY, HKEY_CLASSES_ROOT, KEY_READ, KEY_WOW64_32KEY, REG_EXPAND_SZ, REG_SZ,
+                REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+            },
+            Threading::GetCurrentThreadId,
+            Variant::*,
         },
-        System::{Com::*, Ole::*, Threading::GetCurrentThreadId, Variant::*},
         UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         },
@@ -30,15 +36,13 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::c_void,
     mem::ManuallyDrop,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr,
     time::Instant,
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(test)]
 mod tests;
-
-const APPLICATION: &str = "UnityProServer.IApplication";
 
 /// One STA per worker thread. Besides `CoInitializeEx` it enables outgoing
 /// call cancellation (so the watchdog can `CoCancelCall` a hung call) and
@@ -226,15 +230,6 @@ struct Object {
     interface: Option<String>,
     serial: u64,
 }
-fn bootstrap_interface(interface: &str) -> bool {
-    matches!(
-        interface,
-        "UnityProBroker.IPServerBroker"
-            | "UnityProBroker.IPServerBrokerContext"
-            | "UnityProBroker.IPSBBrokerInfo"
-            | "UnityProBroker.IHealthServerGen"
-    )
-}
 pub struct State {
     catalog: Arc<Catalog>,
     objects: HashMap<String, Object>,
@@ -275,6 +270,9 @@ impl State {
             ),
         }
     }
+    fn com(&self) -> crate::versions::ComQuirks {
+        self.catalog.profile.com
+    }
     fn object(&self, handle: &str) -> Result<&Object> {
         self.objects.get(handle).ok_or_else(|| {
             Error::new(
@@ -290,7 +288,7 @@ impl State {
                 "Object limit reached; release handles",
             ));
         }
-        if interface.as_deref() == Some("UnityProServer.IApplication") {
+        if interface.as_deref() == Some(self.com().application_interface) {
             self.validate_application(&value)?;
         }
         self.next_id += 1;
@@ -309,9 +307,10 @@ impl State {
         self.next_id
     }
     pub fn application_ready(&self) -> bool {
+        let app_interface = self.com().application_interface;
         self.objects
             .values()
-            .any(|object| object.interface.as_deref() == Some("UnityProServer.IApplication"))
+            .any(|object| object.interface.as_deref() == Some(app_interface))
     }
     fn require_application(&self) -> Result<()> {
         if self.application_ready() {
@@ -345,10 +344,11 @@ impl State {
             .collect();
         ordered.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
         let count = ordered.len();
+        let app_interface = self.com().application_interface;
         let mut released_apps = Vec::new();
         for (_, handle) in ordered {
             if let Some(object) = self.objects.remove(&handle)
-                && object.interface.as_deref() == Some(APPLICATION)
+                && object.interface.as_deref() == Some(app_interface)
                 && let Ok(identity) = object.value.cast::<IUnknown>()
             {
                 released_apps.push(identity.as_raw() as usize);
@@ -419,10 +419,7 @@ impl State {
                 .map_err(Error::with_activation_guidance),
             Action::ViewerOpen { handle } => self.viewer_open(&handle),
             Action::Create { class_id } => {
-                if !matches!(
-                    class_id.as_str(),
-                    "UnityProBroker.PServerBroker" | "UnityProBroker.PServerBrokerContext"
-                ) {
+                if !self.com().is_bootstrap_class(&class_id) {
                     self.require_application()?;
                 }
                 self.create(&class_id)
@@ -432,13 +429,13 @@ impl State {
                 operation,
                 arguments,
             } => {
-                if !bootstrap_interface(&operation.interface) {
+                if !self.com().is_bootstrap_interface(&operation.interface) {
                     self.require_application()?;
                 }
                 self.call(&handle, &operation, &arguments)
             }
             Action::Query { handle, interface } => {
-                if !bootstrap_interface(&interface) {
+                if !self.com().is_bootstrap_interface(&interface) {
                     self.require_application()?;
                 }
                 let i = self.catalog.interface(&interface)?;
@@ -475,10 +472,9 @@ impl State {
         }
     }
     fn session_start(&mut self, file_path: Option<String>, trace: &Trace) -> Result<Value> {
+        let com = self.com();
         let started = Instant::now();
-        let broker = trace.run_phase("broker_activation", || {
-            self.create("UnityProBroker.PServerBroker")
-        })?;
+        let broker = trace.run_phase("broker_activation", || self.create(com.broker_class))?;
         let broker_ms = started.elapsed().as_millis();
         let handle = broker["$object"]
             .as_str()
@@ -486,12 +482,12 @@ impl State {
             .to_owned();
         let (id, arguments, phase) = match file_path {
             Some(path) => (
-                "UnityProBroker.IPServerBroker.OpenApplication:method",
-                BTreeMap::from([("StuFileName".into(), json!(path))]),
+                com.open_application_op,
+                BTreeMap::from([(com.open_application_file_param.into(), json!(path))]),
                 "application_open",
             ),
             None => (
-                "UnityProBroker.IPServerBroker.NewApplication:method",
+                com.new_application_op,
                 BTreeMap::new(),
                 "application_create",
             ),
@@ -525,17 +521,152 @@ impl State {
         self.installation.clone().unwrap_or_default()
     }
     fn probe(&mut self, refresh: bool) -> Result<Value> {
+        let com = self.com();
         let (discovered, install_dir) = self.installation(refresh);
-        let path = install_dir.join("pserver.dll");
-        let version = file_version(&path)?;
-        Ok(
-            json!({"platform":"windows","profile":self.catalog.profile.version,"installed_version":version,
-            "compatible":self.catalog.profile.accepts_runtime_version(&version),"server_binary":path,
-            "discovered_installations":discovered,
-            "open_objects":self.objects.len(),"com_apartment":"STA",
-            "application_activation_tested":false,
-            "compatibility_scope":"Only the installation and version of pserver.dll; does not verify that the Control Expert COM server can start."}),
-        )
+        let server_clsid = self
+            .catalog
+            .coclass(com.server_class)
+            .ok()
+            .and_then(|c| c["clsid"].as_str())
+            .map(str::to_owned);
+        let broker_clsid = self
+            .catalog
+            .coclass(com.broker_class)
+            .ok()
+            .and_then(|c| c["clsid"].as_str())
+            .map(str::to_owned);
+        let server_reg = server_clsid.as_deref().and_then(resolve_clsid_binary);
+        let broker_reg = broker_clsid.as_deref().and_then(resolve_clsid_binary);
+
+        let (primary_path, binary_source) = if let Some((path, kind)) = &server_reg {
+            (
+                path.clone(),
+                format!(
+                    "HKCR\\CLSID\\{}\\{kind}",
+                    server_clsid.as_deref().unwrap_or("")
+                ),
+            )
+        } else if let Some((path, kind)) = &broker_reg {
+            (
+                path.clone(),
+                format!(
+                    "HKCR\\CLSID\\{}\\{kind}",
+                    broker_clsid.as_deref().unwrap_or("")
+                ),
+            )
+        } else {
+            (
+                install_dir.join(com.server_binary),
+                "discovered_install_dir".to_owned(),
+            )
+        };
+
+        let primary_ver = read_binary_version_required(&primary_path)?;
+        let installed_version = primary_ver
+            .display_version()
+            .unwrap_or("unknown")
+            .to_owned();
+        let mut compatible = primary_ver
+            .commercial_version()
+            .is_some_and(|v| self.catalog.profile.accepts_runtime_version(v));
+        let mut warnings = Vec::new();
+        if primary_ver.commercial_version().is_none() {
+            warnings.push(format!(
+                "{} lacks a localized ProductVersion string (only fixed version {installed_version}); refusing to infer compatibility from internal build number.",
+                primary_path.display()
+            ));
+        }
+        if binary_source == "discovered_install_dir" {
+            warnings.push(format!(
+                "Neither {} nor {} was found in HKCR\\CLSID; fell back to {}.",
+                com.server_class,
+                com.broker_class,
+                primary_path.display()
+            ));
+        }
+
+        let broker_info = if let Some((broker_path, broker_kind)) = &broker_reg {
+            let broker_ver = crate::versions::discovery::read_binary_version(broker_path);
+            let broker_display = broker_ver
+                .as_ref()
+                .and_then(|v| v.display_version())
+                .map(str::to_owned);
+            let broker_compatible = broker_ver
+                .as_ref()
+                .and_then(|v| v.commercial_version())
+                .is_some_and(|v| self.catalog.profile.accepts_runtime_version(v));
+            if *broker_path != primary_path && !broker_compatible {
+                compatible = false;
+                warnings.push(format!(
+                    "Registered broker {} ({broker_kind}) reported version {:?}, incompatible with profile {}.",
+                    broker_path.display(),
+                    broker_display,
+                    self.catalog.profile.version
+                ));
+            }
+            json!({
+                "path": broker_path,
+                "source": format!("HKCR\\CLSID\\{}\\{broker_kind}", broker_clsid.as_deref().unwrap_or("")),
+                "version": broker_display,
+                "compatible": broker_compatible,
+            })
+        } else {
+            Value::Null
+        };
+
+        let (typelib_checks, typelib_warnings) = self.verify_catalog_typelibs();
+        warnings.extend(typelib_warnings);
+        let typelibs_verified =
+            !typelib_checks.is_empty() && typelib_checks.iter().all(|c| c["matches"] == true);
+
+        Ok(json!({
+            "platform": "windows",
+            "profile": self.catalog.profile.version,
+            "installed_version": installed_version,
+            "compatible": compatible,
+            "server_binary": primary_path,
+            "binary_source": binary_source,
+            "broker_binary": broker_info,
+            "typelibs_verified": typelibs_verified,
+            "typelib_checks": typelib_checks,
+            "warnings": warnings,
+            "discovered_installations": discovered,
+            "open_objects": self.objects.len(),
+            "com_apartment": "STA",
+            "application_activation_tested": false,
+            "compatibility_scope": "Verifies the registered COM server/broker binary version (HKCR\\CLSID) and registered TypeLibs (LoadRegTypeLib); does not verify that the Control Expert COM server can start."
+        }))
+    }
+    fn verify_catalog_typelibs(&self) -> (Vec<Value>, Vec<String>) {
+        let com = self.com();
+        let mut targets: Vec<(String, String, String)> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for class_id in [com.broker_class, com.server_class] {
+            let Ok(class) = self.catalog.coclass(class_id) else {
+                continue;
+            };
+            let loc = &class["location"];
+            let (Some(guid), Some(ver)) = (
+                loc["library_guid"].as_str(),
+                loc["library_version"].as_str(),
+            ) else {
+                continue;
+            };
+            let library = loc["library"].as_str().unwrap_or(class_id).to_owned();
+            if seen.insert((guid.to_ascii_lowercase(), ver.to_owned())) {
+                targets.push((library, guid.to_owned(), ver.to_owned()));
+            }
+        }
+        let mut checks = Vec::with_capacity(targets.len());
+        let mut warnings = Vec::new();
+        for (library, guid_str, ver_str) in targets {
+            let (check, warning) = verify_registered_typelib(&library, &guid_str, &ver_str);
+            checks.push(check);
+            if let Some(w) = warning {
+                warnings.push(w);
+            }
+        }
+        (checks, warnings)
     }
     fn ensure_version(&mut self) -> Result<()> {
         if self.version_verified {
@@ -543,22 +674,28 @@ impl State {
         }
         let p = self.probe(false)?;
         if p["compatible"] != true {
-            return Err(Error::new(
+            let mut err = Error::new(
                 "version_mismatch",
                 format!(
-                    "Profile {} is incompatible with {}",
-                    self.catalog.profile.version, p["installed_version"]
+                    "Profile {} is incompatible with {} ({})",
+                    self.catalog.profile.version, p["installed_version"], p["binary_source"]
                 ),
-            ));
+            );
+            err.details = Some(json!({
+                "profile": self.catalog.profile.version,
+                "installed_version": p["installed_version"],
+                "server_binary": p["server_binary"],
+                "binary_source": p["binary_source"],
+                "broker_binary": p["broker_binary"],
+                "warnings": p["warnings"],
+            }));
+            return Err(err);
         }
         self.version_verified = true;
         Ok(())
     }
     fn create(&mut self, class_id: &str) -> Result<Value> {
-        if matches!(
-            class_id,
-            "UnityProServer.Application" | "PSExeLib.PSEConnector"
-        ) {
+        if self.com().is_direct_activation_blocked(class_id) {
             return Err(Error::new(
                 "operation_blocked",
                 "Start Control Expert through ce_session_start or the broker methods; activating the application directly does not guarantee a headless start.",
@@ -606,21 +743,25 @@ impl State {
         op: &Operation,
         arguments: &BTreeMap<String, Value>,
     ) -> Result<Value> {
+        let com = self.com();
         self.policy.check_static(op)?;
         if policy::is_ui_entry(op) {
-            if op.id != "UnityProServer.IApplication.DisplayStart:method" {
+            if op.id != com.display_start_op {
                 return Err(policy::viewer_blocked(op));
             }
             let mode = first_parameter(op)?;
             let read_only = self
                 .catalog
-                .symbolic_enum(&mode.com_type, "psrHmiReadOnly")?;
-            let requested = match arguments.get("OptionReadWrite") {
+                .symbolic_enum(&mode.com_type, com.hmi_read_only_enum)?;
+            let requested = match arguments.get(com.display_start_mode_param) {
                 Some(Value::String(name)) => self.catalog.symbolic_enum(&mode.com_type, name).ok(),
                 value => value.cloned(),
             };
             if requested.as_ref() != Some(&read_only)
-                || arguments.get("comandLine").and_then(Value::as_str) != Some("")
+                || arguments
+                    .get(com.display_start_command_line_param)
+                    .and_then(Value::as_str)
+                    != Some("")
             {
                 return Err(policy::viewer_blocked(op));
             }
@@ -762,9 +903,7 @@ impl State {
                 );
             }
             error.details = Some(details);
-            if op.interface == "UnityProBroker.IPServerBroker"
-                && (op.name.starts_with("NewApplication") || op.name.starts_with("OpenApplication"))
-            {
+            if com.is_broker_app_factory(&op.interface, &op.name) {
                 error = error.with_activation_guidance();
             }
             return Err(error);
@@ -776,7 +915,7 @@ impl State {
             } else {
                 self.plc_connections.remove(&identity);
             }
-        } else if op.id == "UnityProServer.IApplication.TargetConnectionClose:method" {
+        } else if op.id == com.app_target_connection_close_op {
             let identity = self.identity(handle)?;
             self.plc_connections.remove(&identity);
         }
@@ -794,12 +933,10 @@ impl State {
                     );
                 }
             }
-            if op.interface == "UnityProBroker.IPServerBroker"
-                && (op.name.starts_with("NewApplication") || op.name.starts_with("OpenApplication"))
-            {
+            if com.is_broker_app_factory(&op.interface, &op.name) {
                 for handle in self.handles_since(checkpoint) {
                     let object = self.object(&handle)?;
-                    if object.interface.as_deref() == Some("UnityProServer.IApplication") {
+                    if object.interface.as_deref() == Some(com.application_interface) {
                         self.require_headless(&object.value)?;
                     }
                 }
@@ -819,41 +956,45 @@ impl State {
         serialized
     }
     fn viewer_open(&mut self, handle: &str) -> Result<Value> {
+        let com = self.com();
         self.require_application()?;
-        if self.object(handle)?.interface.as_deref() != Some("UnityProServer.IApplication") {
+        if self.object(handle)?.interface.as_deref() != Some(com.application_interface) {
             return Err(Error::invalid(
                 "handle must be the IApplication reference returned by the session",
             ));
         }
-        let id = "UnityProServer.IApplication.DisplayStart:method";
+        let id = com.display_start_op;
         let operation = self.catalog.operation(id)?.clone();
-        let read_only = self
-            .catalog
-            .symbolic_enum(&first_parameter(&operation)?.com_type, "psrHmiReadOnly")?;
+        let read_only = self.catalog.symbolic_enum(
+            &first_parameter(&operation)?.com_type,
+            com.hmi_read_only_enum,
+        )?;
         let arguments = BTreeMap::from([
-            ("OptionReadWrite".into(), read_only),
-            ("comandLine".into(), json!("")),
+            (com.display_start_mode_param.into(), read_only),
+            (com.display_start_command_line_param.into(), json!("")),
         ]);
         self.call(handle, &self.catalog.prepare(id, &arguments)?, &arguments)?;
-        Ok(
-            json!({"application":{"$object":handle},"viewer_mode":"read_only","same_session":true,"note":"View of the agent session. Editing through COM remains available under the policy; the UI was opened with psrHmiReadOnly."}),
-        )
+        Ok(json!({
+            "application": {"$object": handle},
+            "viewer_mode": "read_only",
+            "same_session": true,
+            "note": format!("View of the agent session. Editing through COM remains available under the policy; the UI was opened with {}.", com.hmi_read_only_enum)
+        }))
     }
     fn project_uses_simulator(&mut self, project_handle: &str) -> Result<bool> {
+        let com = self.com();
         // Compare COM identity against each application's CURRENT project.
         // A simulator selected in another application must never authorize it.
         let project: IUnknown = self.object(project_handle)?.value.cast()?;
         let apps: Vec<String> = self
             .objects
             .iter()
-            .filter(|(_, object)| {
-                object.interface.as_deref() == Some("UnityProServer.IApplication")
-            })
+            .filter(|(_, object)| object.interface.as_deref() == Some(com.application_interface))
             .map(|(handle, _)| handle.clone())
             .collect();
         let project_op = self
             .catalog
-            .prepare("UnityProServer.IApplication.Project:get", &BTreeMap::new())?;
+            .prepare(com.app_project_get_op, &BTreeMap::new())?;
         for app in apps {
             let checkpoint = self.checkpoint();
             let same_project: Result<bool> = (|| {
@@ -874,18 +1015,18 @@ impl State {
         Ok(false)
     }
     fn application_targets_simulator(&mut self, app: &str) -> Result<bool> {
+        let com = self.com();
         // A connection this server opened to a PLC stays authoritative even if
         // SelectTarget is switched back to the simulator without reconnecting.
         if self.plc_connections.contains(&self.identity(app)?) {
             return Ok(false);
         }
-        let target_op = self.catalog.prepare(
-            "UnityProServer.IApplication.SelectTarget:get",
-            &BTreeMap::new(),
-        )?;
+        let target_op = self
+            .catalog
+            .prepare(com.app_select_target_get_op, &BTreeMap::new())?;
         let simulator = self
             .catalog
-            .symbolic_enum(&target_op.return_type, "psrConnectToSimulator")?;
+            .symbolic_enum(&target_op.return_type, com.simulator_target_enum)?;
         let result = self.call(app, &target_op, &BTreeMap::new())?;
         Ok(result["return"] == simulator)
     }
@@ -897,6 +1038,7 @@ impl State {
         op: &Operation,
         arguments: &BTreeMap<String, Value>,
     ) -> Result<Option<bool>> {
+        let com = self.com();
         match policy::restriction(op) {
             Restriction::PlcConnection {
                 simulator_exempt: true,
@@ -904,11 +1046,11 @@ impl State {
                 let parameter = op
                     .parameters
                     .iter()
-                    .find(|p| p.name == "target")
+                    .find(|p| p.name == com.target_connection_param)
                     .ok_or_else(|| Error::new("invalid_catalog", "Missing target parameter"))?;
                 let simulator = self
                     .catalog
-                    .symbolic_enum(&parameter.com_type, "psrConnectToSimulator")?;
+                    .symbolic_enum(&parameter.com_type, com.simulator_target_enum)?;
                 let requested = match arguments.get(&parameter.name) {
                     Some(Value::String(name)) => {
                         self.catalog.symbolic_enum(&parameter.com_type, name).ok()
@@ -921,7 +1063,10 @@ impl State {
                         op,
                         "plc_connection_disabled",
                         policy::ENV_PLC_CONNECTION,
-                        "Connecting to a PLC is blocked. A connection with target=psrConnectToSimulator needs no unlock.",
+                        &format!(
+                            "Connecting to a PLC is blocked. A connection with {}={} needs no unlock.",
+                            com.target_connection_param, com.simulator_target_enum
+                        ),
                     ));
                 }
                 Ok(Some(to_plc))
@@ -929,7 +1074,7 @@ impl State {
             Restriction::PlcWrite {
                 simulator_exempt: true,
             } if !self.policy.allow_plc_write => {
-                let verification = if op.interface == "UnityProServer.IApplication" {
+                let verification = if op.interface == com.application_interface {
                     self.application_targets_simulator(handle)
                 } else {
                     self.project_uses_simulator(handle)
@@ -1222,7 +1367,7 @@ impl State {
         self.store(obj, interface)
     }
     fn validate_application(&self, obj: &IUnknown) -> Result<()> {
-        let version = self.application_property(obj, "UnityProServer.IApplication.Version:get")?;
+        let version = self.application_property(obj, self.com().app_version_get_op)?;
         let version = BSTR::try_from(&version)?.to_string();
         if !self.catalog.profile.accepts_runtime_version(&version) {
             return Err(Error::new(
@@ -1241,11 +1386,12 @@ impl State {
         Ok(())
     }
     fn known_application(&self, obj: &IUnknown) -> Result<bool> {
+        let app_interface = self.com().application_interface;
         let identity: IUnknown = obj.cast()?;
         for object in self
             .objects
             .values()
-            .filter(|o| o.interface.as_deref() == Some("UnityProServer.IApplication"))
+            .filter(|o| o.interface.as_deref() == Some(app_interface))
         {
             let known: IUnknown = object.value.cast()?;
             if known.as_raw() == identity.as_raw() {
@@ -1255,8 +1401,7 @@ impl State {
         Ok(false)
     }
     fn require_headless(&self, obj: &IUnknown) -> Result<()> {
-        let visible =
-            self.application_property(obj, "UnityProServer.IApplication.IsVisible:get")?;
+        let visible = self.application_property(obj, self.com().app_is_visible_get_op)?;
         if visible.vt() != VT_I4 || i32::try_from(&visible)? != 0 {
             return Err(Error::new(
                 "headless_required",
@@ -1268,7 +1413,10 @@ impl State {
     fn application_property(&self, obj: &IUnknown, id: &str) -> Result<VARIANT> {
         let app = query_dispatch(
             obj,
-            &self.catalog.interface("UnityProServer.IApplication")?.guid,
+            &self
+                .catalog
+                .interface(self.com().application_interface)?
+                .guid,
         )?;
         let op = self.catalog.operation(id)?;
         let mut version = VARIANT::default();
@@ -1520,91 +1668,330 @@ fn by_ref(slot: &mut VARIANT, t: &Type) -> Result<VARIANT> {
     }
     Ok(v)
 }
-fn file_version(path: &std::path::Path) -> Result<String> {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    unsafe {
-        let size = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), None);
-        if size == 0 {
-            return Err(Error::new(
-                "installation_not_found",
-                format!("Could not read the version of {}", path.display()),
-            ));
-        }
-        let mut data = vec![0u64; (size as usize).div_ceil(8)];
-        GetFileVersionInfoW(PCWSTR(wide.as_ptr()), None, size, data.as_mut_ptr().cast())?;
-        let mut info: *mut c_void = ptr::null_mut();
-        let mut length = 0;
-        // Schneider's fixed binary version is an internal build identifier
-        // (22.2.12.0 for this 15.1 installation). The localized ProductVersion
-        // string carries the public product release (15, 1, 0, 0).
-        let mut translations = vec![(0x0409u16, 0x04b0u16), (0x0409u16, 0x04e4u16)];
-        if VerQueryValueW(
-            data.as_ptr().cast(),
-            ::windows::core::w!("\\VarFileInfo\\Translation"),
-            &mut info,
-            &mut length,
+fn read_binary_version_required(path: &Path) -> Result<crate::versions::discovery::BinaryVersion> {
+    crate::versions::discovery::read_binary_version(path).ok_or_else(|| {
+        Error::new(
+            "installation_not_found",
+            format!("Could not read the version of {}", path.display()),
         )
-        .as_bool()
-            && !info.is_null()
-        {
-            let values = std::slice::from_raw_parts(info.cast::<u16>(), length as usize / 2);
-            translations.splice(0..0, values.as_chunks::<2>().0.iter().map(|v| (v[0], v[1])));
-        }
-        for (language, page) in translations {
-            let query: Vec<u16> =
-                format!("\\StringFileInfo\\{language:04x}{page:04x}\\ProductVersion")
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect();
-            if VerQueryValueW(
-                data.as_ptr().cast(),
-                PCWSTR(query.as_ptr()),
-                &mut info,
-                &mut length,
-            )
-            .as_bool()
-                && !info.is_null()
-                && length > 0
+    })
+}
+
+/// Resolves `HKCR\CLSID\{clsid}\LocalServer32` or `InprocServer32` (checking both
+/// native and 32-bit WOW64 registry views) to the registered COM server binary path.
+fn resolve_clsid_binary(clsid: &str) -> Option<(PathBuf, &'static str)> {
+    let trimmed = clsid.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        trimmed.to_owned()
+    } else {
+        format!("{{{trimmed}}}")
+    };
+    for server_kind in ["LocalServer32", "InprocServer32"] {
+        let subkey = format!("CLSID\\{normalized}\\{server_kind}");
+        for flags in [KEY_READ, KEY_READ | KEY_WOW64_32KEY] {
+            if let Some(raw) = query_hkcr_default_string(&subkey, flags)
+                && let Some(path) = parse_com_server_path(&raw)
             {
-                let value = String::from_utf16_lossy(std::slice::from_raw_parts(
-                    info.cast::<u16>(),
-                    length as usize,
-                ));
-                let numbers: Vec<_> = value
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if numbers.len() >= 2 {
-                    return Ok(numbers.join("."));
-                }
+                return Some((path, server_kind));
             }
         }
-        if !VerQueryValueW(
-            data.as_ptr().cast(),
-            ::windows::core::w!("\\"),
-            &mut info,
-            &mut length,
+    }
+    None
+}
+
+fn query_hkcr_default_string(
+    subkey: &str,
+    access: ::windows::Win32::System::Registry::REG_SAM_FLAGS,
+) -> Option<String> {
+    let wide_subkey: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let mut handle = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(wide_subkey.as_ptr()),
+            None,
+            access,
+            &mut handle,
         )
-        .as_bool()
-            || length < std::mem::size_of::<VS_FIXEDFILEINFO>() as u32
-        {
-            return Err(Error::new(
-                "version_unavailable",
-                "File without VS_FIXEDFILEINFO",
-            ));
+    };
+    if status != ERROR_SUCCESS || handle.is_invalid() {
+        return None;
+    }
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
         }
-        let info = &*info.cast::<VS_FIXEDFILEINFO>();
-        Ok(format!(
-            "{}.{}.{}.{}",
-            info.dwProductVersionMS >> 16,
-            info.dwProductVersionMS & 65535,
-            info.dwProductVersionLS >> 16,
-            info.dwProductVersionLS & 65535
-        ))
+    }
+    let _guard = KeyGuard(handle);
+
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            handle,
+            PCWSTR::null(),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status != ERROR_SUCCESS || byte_len == 0 {
+        return None;
+    }
+    if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+        return None;
+    }
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let mut actual_len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            handle,
+            PCWSTR::null(),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr().cast::<u8>()),
+            Some(&mut actual_len),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let utf16_len = (actual_len as usize) / 2;
+    let slice = &buf[..utf16_len.min(buf.len())];
+    let trimmed = slice
+        .iter()
+        .position(|&c| c == 0)
+        .map_or(slice, |pos| &slice[..pos]);
+    let raw = String::from_utf16_lossy(trimmed);
+    let expanded = if value_type == REG_EXPAND_SZ {
+        crate::versions::discovery::expand_env_vars(&raw)
+    } else {
+        raw
+    };
+    let s = expanded.trim().to_owned();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Extracts the executable or DLL path from a `LocalServer32` or `InprocServer32` registry value,
+/// handling quoted paths, unquoted paths with spaces, and trailing command-line switches.
+fn parse_com_server_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let quoted = rest.split_once('"').map_or(rest, |(path, _)| path).trim();
+        return (!quoted.is_empty()).then(|| PathBuf::from(quoted));
+    }
+    if Path::new(trimmed).is_file() {
+        return Some(PathBuf::from(trimmed));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for ext in [".exe", ".dll", ".ocx", ".tlb"] {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(ext) {
+            let end = search_from + rel + ext.len();
+            match trimmed.as_bytes().get(end) {
+                None => return Some(PathBuf::from(trimmed)),
+                Some(b) if b.is_ascii_whitespace() => {
+                    return Some(PathBuf::from(trimmed[..end].trim()));
+                }
+                _ => search_from = end,
+            }
+        }
+    }
+    for flag in [" /", " -", "\t/", "\t-"] {
+        if let Some((prefix, _)) = trimmed.split_once(flag) {
+            let candidate = prefix.trim();
+            if !candidate.is_empty() {
+                return Some(PathBuf::from(candidate));
+            }
+        }
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn parse_typelib_version(version: &str) -> Option<(u16, u16)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u16>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u16>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor))
+}
+
+fn verify_registered_typelib(
+    library: &str,
+    guid_str: &str,
+    version_str: &str,
+) -> (Value, Option<String>) {
+    let Ok(expected_guid) = parse_guid(guid_str) else {
+        let warning = format!("Catalog TypeLib {library} has invalid GUID {guid_str:?}.");
+        return (
+            json!({
+                "library": library,
+                "expected_guid": guid_str,
+                "expected_version": version_str,
+                "loaded": false,
+                "matches": false,
+                "error": "invalid_guid",
+            }),
+            Some(warning),
+        );
+    };
+    let Some((major, minor)) = parse_typelib_version(version_str) else {
+        let warning = format!("Catalog TypeLib {library} has invalid version {version_str:?}.");
+        return (
+            json!({
+                "library": library,
+                "expected_guid": guid_str,
+                "expected_version": version_str,
+                "loaded": false,
+                "matches": false,
+                "error": "invalid_version",
+            }),
+            Some(warning),
+        );
+    };
+    match unsafe { LoadRegTypeLib(&expected_guid, major, minor, 0) } {
+        Ok(typelib) => unsafe {
+            match typelib.GetLibAttr() {
+                Ok(attr_ptr) if !attr_ptr.is_null() => {
+                    let loaded_guid = (*attr_ptr).guid;
+                    let loaded_major = (*attr_ptr).wMajorVerNum;
+                    let loaded_minor = (*attr_ptr).wMinorVerNum;
+                    typelib.ReleaseTLibAttr(attr_ptr);
+                    let loaded_version = format!("{loaded_major}.{loaded_minor}");
+                    let matches = loaded_guid == expected_guid
+                        && loaded_major == major
+                        && loaded_minor == minor;
+                    let warning = (!matches).then(|| {
+                        format!(
+                            "Registered TypeLib {library} loaded version {loaded_version} (expected {version_str})."
+                        )
+                    });
+                    (
+                        json!({
+                            "library": library,
+                            "expected_guid": guid_str,
+                            "expected_version": version_str,
+                            "loaded": true,
+                            "loaded_version": loaded_version,
+                            "matches": matches,
+                        }),
+                        warning,
+                    )
+                }
+                Ok(_) => {
+                    let warning = format!("Registered TypeLib {library} returned null TLIBATTR.");
+                    (
+                        json!({
+                            "library": library,
+                            "expected_guid": guid_str,
+                            "expected_version": version_str,
+                            "loaded": true,
+                            "matches": false,
+                            "error": "null_tlibattr",
+                        }),
+                        Some(warning),
+                    )
+                }
+                Err(err) => {
+                    let hresult = format!("0x{:08X}", err.code().0 as u32);
+                    let warning = format!(
+                        "Registered TypeLib {library} GetLibAttr failed ({hresult}): {}",
+                        err.message()
+                    );
+                    (
+                        json!({
+                            "library": library,
+                            "expected_guid": guid_str,
+                            "expected_version": version_str,
+                            "loaded": true,
+                            "matches": false,
+                            "hresult": hresult,
+                            "error": err.message(),
+                        }),
+                        Some(warning),
+                    )
+                }
+            }
+        },
+        Err(err) => {
+            let hresult = format!("0x{:08X}", err.code().0 as u32);
+            let warning = format!(
+                "LoadRegTypeLib failed for {library} ({guid_str} v{version_str}, {hresult}): {}",
+                err.message()
+            );
+            (
+                json!({
+                    "library": library,
+                    "expected_guid": guid_str,
+                    "expected_version": version_str,
+                    "loaded": false,
+                    "matches": false,
+                    "hresult": hresult,
+                    "error": err.message(),
+                }),
+                Some(warning),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe_unit_tests {
+    use super::*;
+
+    #[test]
+    fn parse_com_server_path_handles_quotes_spaces_and_switches() {
+        assert_eq!(
+            parse_com_server_path(
+                r#"C:\PROGRA~2\COMMON~1\SCHNEI~1\COMMON~1\PSBROKER\psbroker.exe"#
+            ),
+            Some(PathBuf::from(
+                r#"C:\PROGRA~2\COMMON~1\SCHNEI~1\COMMON~1\PSBROKER\psbroker.exe"#
+            ))
+        );
+        assert_eq!(
+            parse_com_server_path(
+                r#"C:\Program Files (x86)\Schneider Electric\Control Expert 15.1\pserver.dll"#
+            ),
+            Some(PathBuf::from(
+                r#"C:\Program Files (x86)\Schneider Electric\Control Expert 15.1\pserver.dll"#
+            ))
+        );
+        assert_eq!(
+            parse_com_server_path(
+                r#""C:\Program Files (x86)\Schneider Electric\psbroker.exe" /Automation"#
+            ),
+            Some(PathBuf::from(
+                r#"C:\Program Files (x86)\Schneider Electric\psbroker.exe"#
+            ))
+        );
+        assert_eq!(
+            parse_com_server_path(r#"C:\Program Files\Schneider Electric\psbroker.exe /Embedding"#),
+            Some(PathBuf::from(
+                r#"C:\Program Files\Schneider Electric\psbroker.exe"#
+            ))
+        );
+        assert_eq!(parse_com_server_path("   "), None);
+    }
+
+    #[test]
+    fn parse_typelib_version_parses_major_minor() {
+        assert_eq!(parse_typelib_version("1.0"), Some((1, 0)));
+        assert_eq!(parse_typelib_version("2.15"), Some((2, 15)));
+        assert_eq!(parse_typelib_version("3"), Some((3, 0)));
+        assert_eq!(parse_typelib_version("1.0.0"), None);
+        assert_eq!(parse_typelib_version("abc"), None);
     }
 }

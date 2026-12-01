@@ -3,9 +3,8 @@
 use super::Profile;
 use schemars::JsonSchema;
 use serde::Serialize;
-#[cfg(any(windows, test))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 
 /// Metadata describing a discovered local Control Expert / Unity Pro installation.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -17,6 +16,57 @@ pub struct Installation {
     pub pserver_version: Option<String>,
     pub xsd_count: usize,
     pub source: String,
+}
+
+/// Version metadata extracted from a Windows PE version resource (`GetFileVersionInfoW`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryVersion {
+    /// Localized `StringFileInfo\...\ProductVersion` string (carries the commercial
+    /// Control Expert release, e.g. `"15.1.0.0"`).
+    pub product_version: Option<String>,
+    /// Binary `VS_FIXEDFILEINFO` product version (internal Schneider build identifier,
+    /// e.g. `"22.2.12.0"` — never used to infer the commercial release version).
+    pub fixed_version: Option<String>,
+}
+
+impl BinaryVersion {
+    /// Returns the commercial product version string when present.
+    ///
+    /// Never falls back to `VS_FIXEDFILEINFO` internal build numbers (e.g. `22.2.12.0`).
+    pub fn commercial_version(&self) -> Option<&str> {
+        self.product_version.as_deref()
+    }
+
+    /// Returns the best available version string for diagnostic reporting
+    /// (`ProductVersion` first, then `VS_FIXEDFILEINFO`).
+    pub fn display_version(&self) -> Option<&str> {
+        self.product_version
+            .as_deref()
+            .or(self.fixed_version.as_deref())
+    }
+}
+
+/// Reads both `StringFileInfo\ProductVersion` and `VS_FIXEDFILEINFO` from a Windows binary.
+///
+/// Returns `None` on non-Windows platforms or when the file has no readable version resource.
+pub fn read_binary_version(path: &Path) -> Option<BinaryVersion> {
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+
+    #[cfg(windows)]
+    {
+        win::read_binary_version(path)
+    }
+}
+
+/// Reads the localized `ProductVersion` string from a Windows binary.
+///
+/// Unlike legacy callers, this never falls back to the internal `VS_FIXEDFILEINFO` build number.
+pub fn read_product_version(path: &Path) -> Option<String> {
+    read_binary_version(path).and_then(|v| v.product_version)
 }
 
 /// Discovers local Control Expert / Unity Pro installations from the Windows Registry
@@ -47,6 +97,83 @@ fn select_matching_install_dir(profile: &Profile, installations: &[Installation]
         .find(|inst| profile.matches_installation(inst))
         .map(|inst| inst.install_dir.clone())
         .unwrap_or_else(|| PathBuf::from(profile.install_dir))
+}
+
+/// Expands Windows-style `%VAR%` environment variable references (such as those stored in
+/// `REG_EXPAND_SZ` registry values), leaving unknown or unclosed `%...` sequences intact.
+pub fn expand_env_vars(input: &str) -> String {
+    expand_env_vars_with(input, lookup_env_case_insensitive)
+}
+
+/// Expands `%VAR%` references using a custom lookup function (deterministic for tests).
+pub fn expand_env_vars_with<F>(input: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let name = &after_start[..end];
+            if !name.is_empty()
+                && let Some(val) = lookup(name)
+            {
+                out.push_str(&val);
+                rest = &after_start[end + 1..];
+                continue;
+            }
+            // Unknown or empty variable name: emit the leading '%' and keep scanning
+            // from the next character so a literal '%' never swallows a later '%VAR%'.
+            out.push('%');
+            rest = after_start;
+        } else {
+            out.push('%');
+            out.push_str(after_start);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn lookup_env_case_insensitive(name: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(name) {
+        return Some(val);
+    }
+    std::env::vars()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
+/// Extracts numeric components from a version string (e.g. `"16.0"` -> `[16, 0]`).
+pub fn parse_version_tuple(version: &str) -> Vec<u32> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect()
+}
+
+/// Compares two version strings numerically so `"16.0"` sorts after `"9.1"` and `"15.10"`
+/// sorts after `"15.2"`. Non-numeric strings such as `"unknown"` sort after numeric versions.
+pub fn compare_version_strings(a: &str, b: &str) -> Ordering {
+    let a_nums = parse_version_tuple(a);
+    let b_nums = parse_version_tuple(b);
+    a_nums
+        .is_empty()
+        .cmp(&b_nums.is_empty())
+        .then_with(|| a_nums.cmp(&b_nums))
+        .then_with(|| a.cmp(b))
+}
+
+/// Sorts discovered installations by numeric version ascending, then by install directory.
+pub fn sort_installations(installations: &mut [Installation]) {
+    installations.sort_by(|a, b| {
+        compare_version_strings(&a.version, &b.version)
+            .then_with(|| a.install_dir.cmp(&b.install_dir))
+    });
 }
 
 #[cfg(any(windows, test))]
@@ -87,7 +214,6 @@ fn canonical_path_key(path: &Path) -> String {
         .to_lowercase()
 }
 
-#[cfg(any(windows, test))]
 fn extract_major_minor(text: &str) -> Option<String> {
     let numbers: Vec<&str> = text
         .split(|c: char| !c.is_ascii_digit())
@@ -102,7 +228,21 @@ fn extract_major_minor(text: &str) -> Option<String> {
     }
 }
 
-#[cfg(any(windows, test))]
+/// Infers the commercial Control Expert release version from a [`BinaryVersion`] (using ONLY its
+/// commercial `ProductVersion` string, never its internal `VS_FIXEDFILEINFO` build number),
+/// falling back to the installation directory name and then an optional registry hint.
+pub fn infer_version_from_binary(
+    binary_version: Option<&BinaryVersion>,
+    install_dir: &Path,
+    registry_hint: Option<&str>,
+) -> String {
+    infer_version(
+        binary_version.and_then(BinaryVersion::commercial_version),
+        install_dir,
+        registry_hint,
+    )
+}
+
 fn infer_version(
     pserver_version: Option<&str>,
     install_dir: &Path,
@@ -125,10 +265,12 @@ fn infer_version(
 #[cfg(windows)]
 mod win {
     use super::{
-        Installation, canonical_path_key, count_xsd_files, infer_version, normalize_dir_path,
+        BinaryVersion, Installation, canonical_path_key, count_xsd_files, expand_env_vars,
+        infer_version_from_binary, normalize_dir_path, sort_installations,
     };
     use std::collections::HashSet;
     use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
     use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
@@ -238,7 +380,13 @@ mod win {
                 .iter()
                 .position(|&c| c == 0)
                 .map_or(slice, |pos| &slice[..pos]);
-            let s = String::from_utf16_lossy(trimmed).trim().to_owned();
+            let raw = String::from_utf16_lossy(trimmed);
+            let expanded = if value_type == REG_EXPAND_SZ {
+                expand_env_vars(&raw)
+            } else {
+                raw
+            };
+            let s = expanded.trim().to_owned();
             if s.is_empty() { None } else { Some(s) }
         }
     }
@@ -364,16 +512,11 @@ mod win {
         }
     }
 
-    fn read_product_version(path: &Path) -> Option<String> {
+    pub(super) fn read_binary_version(path: &Path) -> Option<BinaryVersion> {
         if !path.is_file() {
             return None;
         }
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
             let size = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), None);
             if size == 0 {
@@ -387,6 +530,9 @@ mod win {
             }
             let mut info: *mut c_void = ptr::null_mut();
             let mut length = 0u32;
+            // Schneider's fixed binary version is an internal build identifier
+            // (e.g. 22.2.12.0 for CE 15.1). The localized ProductVersion string
+            // carries the public commercial release (e.g. 15, 1, 0, 0).
             let mut translations = vec![(0x0409u16, 0x04b0u16), (0x0409u16, 0x04e4u16)];
             if VerQueryValueW(
                 data.as_ptr().cast(),
@@ -396,10 +542,12 @@ mod win {
             )
             .as_bool()
                 && !info.is_null()
+                && length >= 4
             {
                 let values = std::slice::from_raw_parts(info.cast::<u16>(), length as usize / 2);
                 translations.splice(0..0, values.as_chunks::<2>().0.iter().map(|v| (v[0], v[1])));
             }
+            let mut product_version = None;
             for (language, page) in translations {
                 let query: Vec<u16> =
                     format!("\\StringFileInfo\\{language:04x}{page:04x}\\ProductVersion")
@@ -416,39 +564,51 @@ mod win {
                     && !info.is_null()
                     && length > 0
                 {
-                    let value = String::from_utf16_lossy(std::slice::from_raw_parts(
-                        info.cast::<u16>(),
-                        length as usize,
-                    ));
+                    let raw_slice = std::slice::from_raw_parts(info.cast::<u16>(), length as usize);
+                    let trimmed = raw_slice
+                        .iter()
+                        .position(|&c| c == 0)
+                        .map_or(raw_slice, |pos| &raw_slice[..pos]);
+                    let value = String::from_utf16_lossy(trimmed);
                     let numbers: Vec<_> = value
                         .split(|c: char| !c.is_ascii_digit())
                         .filter(|s| !s.is_empty())
                         .collect();
                     if numbers.len() >= 2 {
-                        return Some(numbers.join("."));
+                        product_version = Some(numbers.join("."));
+                        break;
                     }
                 }
             }
-            if !VerQueryValueW(
+            let fixed_version = if VerQueryValueW(
                 data.as_ptr().cast(),
                 windows::core::w!("\\"),
                 &mut info,
                 &mut length,
             )
             .as_bool()
-                || info.is_null()
-                || (length as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+                && !info.is_null()
+                && (length as usize) >= std::mem::size_of::<VS_FIXEDFILEINFO>()
             {
-                return None;
+                let fixed = &*info.cast::<VS_FIXEDFILEINFO>();
+                Some(format!(
+                    "{}.{}.{}.{}",
+                    fixed.dwProductVersionMS >> 16,
+                    fixed.dwProductVersionMS & 0xFFFF,
+                    fixed.dwProductVersionLS >> 16,
+                    fixed.dwProductVersionLS & 0xFFFF
+                ))
+            } else {
+                None
+            };
+            if product_version.is_none() && fixed_version.is_none() {
+                None
+            } else {
+                Some(BinaryVersion {
+                    product_version,
+                    fixed_version,
+                })
             }
-            let fixed = &*info.cast::<VS_FIXEDFILEINFO>();
-            Some(format!(
-                "{}.{}.{}.{}",
-                fixed.dwProductVersionMS >> 16,
-                fixed.dwProductVersionMS & 0xFFFF,
-                fixed.dwProductVersionLS >> 16,
-                fixed.dwProductVersionLS & 0xFFFF
-            ))
         }
     }
 
@@ -465,10 +625,14 @@ mod win {
                 continue;
             }
             let pserver_dll = cand.install_dir.join("pserver.dll");
-            let pserver_version = read_product_version(&pserver_dll);
+            let binary_version = read_binary_version(&pserver_dll);
+            let pserver_version = binary_version
+                .as_ref()
+                .and_then(BinaryVersion::commercial_version)
+                .map(str::to_owned);
             let xsd_count = count_xsd_files(&cand.install_dir.join("SrcXmlSchema"));
-            let version = infer_version(
-                pserver_version.as_deref(),
+            let version = infer_version_from_binary(
+                binary_version.as_ref(),
                 &cand.install_dir,
                 cand.version_hint.as_deref(),
             );
@@ -482,11 +646,7 @@ mod win {
             });
         }
 
-        results.sort_by(|a, b| {
-            a.version
-                .cmp(&b.version)
-                .then_with(|| a.install_dir.cmp(&b.install_dir))
-        });
+        sort_installations(&mut results);
         results
     }
 }
@@ -513,6 +673,76 @@ mod tests {
         assert_eq!(
             infer_version(None, Path::new(r"C:\Custom\CE"), None),
             "unknown"
+        );
+    }
+
+    #[test]
+    fn infer_version_never_falls_back_to_internal_fixed_build_number() {
+        let fixed_only = BinaryVersion {
+            product_version: None,
+            fixed_version: Some("22.2.12.0".to_owned()),
+        };
+        assert_eq!(fixed_only.commercial_version(), None);
+        assert_eq!(fixed_only.display_version(), Some("22.2.12.0"));
+
+        let dir = Path::new(r"C:\Program Files (x86)\Schneider Electric\Control Expert 15.1");
+        assert_eq!(
+            infer_version_from_binary(Some(&fixed_only), dir, None),
+            "15.1"
+        );
+        assert_eq!(
+            infer_version_from_binary(Some(&fixed_only), Path::new(r"C:\Custom\CE"), Some("V16.0")),
+            "16.0"
+        );
+        assert_eq!(
+            infer_version_from_binary(Some(&fixed_only), Path::new(r"C:\Custom\CE"), None),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn expand_env_vars_handles_standard_and_edge_cases() {
+        let lookup = |name: &str| match name.to_ascii_lowercase().as_str() {
+            "programfiles(x86)" => Some(r"C:\Program Files (x86)".to_owned()),
+            "programfiles" => Some(r"C:\Program Files".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_vars_with(
+                r"%ProgramFiles(x86)%\Schneider Electric\Control Expert 15.1",
+                lookup
+            ),
+            r"C:\Program Files (x86)\Schneider Electric\Control Expert 15.1"
+        );
+        assert_eq!(
+            expand_env_vars_with(r"%PROGRAMFILES%\Schneider Electric\CE", lookup),
+            r"C:\Program Files\Schneider Electric\CE"
+        );
+        assert_eq!(
+            expand_env_vars_with(r"%UNKNOWN_VAR%\Schneider", lookup),
+            r"%UNKNOWN_VAR%\Schneider"
+        );
+        assert_eq!(
+            expand_env_vars_with(r"100% of %ProgramFiles%\CE", lookup),
+            r"100% of C:\Program Files\CE"
+        );
+        assert_eq!(
+            expand_env_vars_with(r"C:\NoVars\Here", lookup),
+            r"C:\NoVars\Here"
+        );
+        assert_eq!(
+            expand_env_vars_with(r"trailing %unclosed", lookup),
+            r"trailing %unclosed"
+        );
+    }
+
+    #[test]
+    fn compare_version_strings_sorts_numerically() {
+        let mut versions = vec!["16.0", "9.1", "unknown", "15.10", "15.2", "15.1"];
+        versions.sort_by(|a, b| compare_version_strings(a, b));
+        assert_eq!(
+            versions,
+            vec!["9.1", "15.1", "15.2", "15.10", "16.0", "unknown"]
         );
     }
 

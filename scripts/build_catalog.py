@@ -7,7 +7,7 @@ No third-party Python dependencies; no COM calls or project changes.
 """
 import argparse
 import collections
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -16,13 +16,14 @@ import re
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+OPTIONAL_RESOURCE_RE = re.compile(r'pserver\.dll\\\d+$', re.IGNORECASE)
 
 
 def _version_slug(version):
     return re.sub(r'[^0-9A-Za-z]+', '_', version).strip('_')
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', default='15.1', help='Control Expert version (default: 15.1)')
     parser.add_argument('--install-dir', default='', help='Control Expert installation directory (defaults to standard Program Files path for --version)')
@@ -30,19 +31,36 @@ def parse_args():
     parser.add_argument('--output', dest='output_path', default='', help='Path to write the generated catalog JSON')
     parser.add_argument('raw_pos', nargs='?', help='Legacy positional input path (overrides default if --input is omitted)')
     parser.add_argument('out_pos', nargs='?', help='Legacy positional output path (overrides default if --output is omitted)')
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-ARGS = parse_args()
-VERSION = ARGS.version
-SLUG = _version_slug(VERSION)
-TEMP_DIR = Path(os.environ.get('TEMP') or tempfile.gettempdir())
-DEFAULT_RAW = TEMP_DIR / ('controlexpert_typelibs_raw.json' if VERSION == '15.1' else f'controlexpert_{SLUG}_typelibs_raw.json')
-DEFAULT_OUT = ROOT / ('control_expert_api_catalog.json' if VERSION == '15.1' else f'control_expert_{SLUG}_api_catalog.json')
-RAW = Path(ARGS.input_path or ARGS.raw_pos) if (ARGS.input_path or ARGS.raw_pos) else DEFAULT_RAW
-OUT = Path(ARGS.output_path or ARGS.out_pos) if (ARGS.output_path or ARGS.out_pos) else DEFAULT_OUT
-raw = json.loads(RAW.read_text(encoding='utf-8-sig'))
-INSTALL_DIR = ARGS.install_dir or raw.get('install_dir') or rf'C:\Program Files (x86)\Schneider Electric\Control Expert {VERSION}'
+def resolve_surveyed_on():
+    epoch = os.environ.get('SOURCE_DATE_EPOCH')
+    if epoch:
+        return datetime.fromtimestamp(int(epoch), tz=timezone.utc).date().isoformat()
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def resolve_file_sha256(lib):
+    precomputed = lib.get('file_sha256')
+    if isinstance(precomputed, str) and precomputed.strip():
+        return precomputed.strip().lower()
+    real_file = Path(re.sub(r'\\\d+$', '', lib['path']))
+    return hashlib.sha256(real_file.read_bytes()).hexdigest()
+
+
+def split_discovery_failures(raw):
+    mandatory = []
+    optional = list(raw.get('optional_resource_misses', []))
+    for failure in raw.get('discovery_failures', []):
+        path = str(failure.get('path', '')) if isinstance(failure, dict) else str(failure)
+        if OPTIONAL_RESOURCE_RE.search(path):
+            optional.append(failure)
+        else:
+            mandatory.append(failure)
+    return mandatory, optional
+
+
 INFRA = {'QueryInterface', 'AddRef', 'Release', 'GetTypeInfoCount', 'GetTypeInfo', 'GetIDsOfNames', 'Invoke'}
 LIB_INFO = {
     'UnityProBroker': ('ude', 'Creation and retrieval of Control Expert sessions and authentication context.'),
@@ -366,218 +384,251 @@ def parameter(p):
     if 'default_read_error' in p: result['default_value_read_error'] = p['default_read_error']
     return result
 
-libs = raw['libraries']
-interfaces, functions, enums, aliases, classes, libraries = [], [], [], [], [], []
-type_by_name = {(l['name'], t['documentation']['name']):t for l in libs for t in l['types']}
-# Coclasses identify default interfaces returned by properties typed as classes.
-class_defaults = {}
-event_guids = set()
-for lib in libs:
-    for t in lib['types']:
-        if t['kind'] == 'TKIND_COCLASS':
-            for impl in t['implemented_types']:
-                if 'FSOURCE' in impl['flags']: event_guids.add(impl['guid'])
-                if 'FDEFAULT' in impl['flags'] and 'FSOURCE' not in impl['flags']:
-                    class_defaults[(lib['name'],t['documentation']['name'])] = impl['name']
-
-def target_interfaces(t):
-    b = base_type(t)
-    if b['kind'] != 'VT_USERDEFINED': return []
-    ln, n = b.get('library'), b['name']
-    target = type_by_name.get((ln, n))
-    if target and target['kind'] in ('TKIND_INTERFACE','TKIND_DISPATCH'): return [ln+'.'+n]
-    default = class_defaults.get((ln,n))
-    return [ln+'.'+default] if default else []
-
-edges = collections.defaultdict(list)
-roots = {}
-for lib in libs:
-    for t in lib['types']:
-        if t['kind'] != 'TKIND_COCLASS': continue
-        for reg in raw['registration'].get(t['guid'],[]):
-            # The broker is the useful application entry point. Registered
-            # child coclasses are not substitutes for objects in a project.
-            preferred_root = (lib['name'], t['documentation']['name']) in {
-                ('UnityProBroker','PServerBroker'), ('UnityProBroker','PServerBrokerContext'),
-                ('UnityProLibset','RootLibsetServer'), ('UnitySecurityServer','SecurityServer'),
-                ('UnitySecurityServer','Security'), ('UnityFdtCatalogServerLib','UnityFdtCatalogServerObject'),
-                ('LoggerLib','LogServ'), ('CsConfigMgr','CsConfigMgr')}
-            if reg and reg.get('ProgID') and preferred_root:
+def build_catalog(raw, version, install_dir):
+    libs = raw['libraries']
+    interfaces, functions, enums, aliases, classes, libraries = [], [], [], [], [], []
+    type_by_name = {(l['name'], t['documentation']['name']): t for l in libs for t in l['types']}
+    # Coclasses identify default interfaces returned by properties typed as classes.
+    class_defaults = {}
+    event_guids = set()
+    for lib in libs:
+        for t in lib['types']:
+            if t['kind'] == 'TKIND_COCLASS':
                 for impl in t['implemented_types']:
+                    if 'FSOURCE' in impl['flags']:
+                        event_guids.add(impl['guid'])
                     if 'FDEFAULT' in impl['flags'] and 'FSOURCE' not in impl['flags']:
-                        roots[lib['name']+'.'+impl['name']] = f'CreateObject("{reg["ProgID"]}")'
-for lib in libs:
-    for t in lib['types']:
-        origin = lib['name']+'.'+t['documentation']['name']
-        for f in t['functions']:
-            if f['documentation']['name'] in INFRA: continue
-            targets = target_interfaces(f['return_type'])
-            for p in f['parameters']:
-                if p['flags_value'] & 2: targets += target_interfaces(p['type'])
-            for target in targets:
-                edges[origin].append((target, f['documentation']['name'], f['invoke_kind'], f['parameters']))
-# Secondary interfaces that Control Expert clients obtain through QueryInterface.
-secondary = {
-    'UnityProServer.IProject': ['UnityProServer.IProject2','PSRDtmLib.IProject3'],
-    'UnityProServer.IProject2': ['PSRDtmLib.IProject3'],
-    'UnityProServer.IConfiguration': ['PSRConfigurationLib.IConfiguration2'],
-    'UnityProServer.ISection': ['UnityProServer.ISection2','UnityProServer.ISFCSection'],
-}
-access = {k:{'expression':v,'source':'registry_and_type_graph','validated_at_runtime':False} for k,v in roots.items()}
-queue = collections.deque(roots)
-while queue:
-    origin=queue.popleft()
-    # Prefer existing-object lookup to collection mutation in example paths.
-    ordered_edges=sorted(edges[origin], key=lambda e: (0 if e[1]=='Item' else 1 if e[2]=='INVOKE_PROPERTYGET' else 3 if e[1].startswith(('Add','New','Create')) else 2))
-    for target, name, inv, ps in ordered_edges:
-        if target not in access:
-            ins = [p['name'] for p in ps if p['flags_value'] & 1]
-            call = name + ('(' + ', '.join('<'+p+'>' for p in ins) + ')' if inv=='INVOKE_FUNC' or ins else '')
-            access[target]={'expression':access[origin]['expression']+'.'+call,'source':'registry_and_type_graph','validated_at_runtime':False}
-            queue.append(target)
-    for target in secondary.get(origin,[]):
-        if target not in access:
-            interface_name=target.split('.')[-1]
-            access[target]={'expression':access[origin]['expression']+f'.QueryInterface(IID_{interface_name})',
-                            'source':'secondary_interface; verify_support_on_object', 'validated_at_runtime':False}
-            queue.append(target)
+                        class_defaults[(lib['name'], t['documentation']['name'])] = impl['name']
 
-for lib in libs:
-    ln=lib['name']
-    category, summary=LIB_INFO.get(ln, ('ude_extension', f'Type library {ln} detected in Control Expert {VERSION}.'))
-    is_private=category in RESTRICTED_CATEGORIES
-    lib_functions=[]
-    real_file=Path(re.sub(r'\\\d+$','',lib['path']))
-    location={'file':lib['path'],'library':ln,'library_guid':lib['guid'],'library_version':lib['version']}
-    library={'id':ln,'description':summary,'category':category,'original_documentation':lib['documentation'],
-             'location':lib['path'],'equivalent_locations':[p for p in lib.get('alternate_paths',[]) if p],
-             'guid':lib['guid'],'version':lib['version'],'platform':lib['platform'],'lcid':lib['lcid'],
-             'file_sha256':hashlib.sha256(real_file.read_bytes()).hexdigest(),
-             'public_support_confirmed':None,
-             'support_warning': 'The name identifies a private, internal or test interface.' if is_private else 'Detected in the installation; presence in a type library does not guarantee contractual support from Schneider.'}
-    for t in lib['types']:
-        tn=t['documentation']['name']; tid=ln+'.'+tn
-        loc=dict(location,type_index=t['index'],type=tn,type_guid=t['guid'])
-        if t['kind'] in {'TKIND_INTERFACE','TKIND_DISPATCH'}:
-            # IIOEvents and ITimerEvents are project collections, not callbacks.
-            event = t['guid'] in event_guids or tn in {'IPSRApplicationEvents','IPSEConnectorEvents'}
-            interface={'id':tid,'name':tn,'guid':t['guid'],'category':category,
-                       'original_description':t['documentation']['text'],'com_type':t['kind'],
-                       'com_flags':t['flags'],'location':loc,'base_interfaces':t['implemented_types'],
-                       'is_event_interface':event,
-                       'access':access.get(tid,{'expression':None,'source':'no_typed_path_from_a_registered_coclass',
-                                              'note':'Obtain the object through another contract or implement an event sink.'}),
-                       'functions':[], 'omitted_inherited_com_members':[]}
+    def target_interfaces(t):
+        b = base_type(t)
+        if b['kind'] != 'VT_USERDEFINED':
+            return []
+        ln, n = b.get('library'), b['name']
+        target = type_by_name.get((ln, n))
+        if target and target['kind'] in ('TKIND_INTERFACE', 'TKIND_DISPATCH'):
+            return [ln + '.' + n]
+        default = class_defaults.get((ln, n))
+        return [ln + '.' + default] if default else []
+
+    edges = collections.defaultdict(list)
+    roots = {}
+    for lib in libs:
+        for t in lib['types']:
+            if t['kind'] != 'TKIND_COCLASS':
+                continue
+            for reg in raw.get('registration', {}).get(t['guid'], []):
+                # The broker is the useful application entry point. Registered
+                # child coclasses are not substitutes for objects in a project.
+                preferred_root = (lib['name'], t['documentation']['name']) in {
+                    ('UnityProBroker', 'PServerBroker'), ('UnityProBroker', 'PServerBrokerContext'),
+                    ('UnityProLibset', 'RootLibsetServer'), ('UnitySecurityServer', 'SecurityServer'),
+                    ('UnitySecurityServer', 'Security'), ('UnityFdtCatalogServerLib', 'UnityFdtCatalogServerObject'),
+                    ('LoggerLib', 'LogServ'), ('CsConfigMgr', 'CsConfigMgr'),
+                }
+                if reg and reg.get('ProgID') and preferred_root:
+                    for impl in t['implemented_types']:
+                        if 'FDEFAULT' in impl['flags'] and 'FSOURCE' not in impl['flags']:
+                            roots[lib['name'] + '.' + impl['name']] = f'CreateObject("{reg["ProgID"]}")'
+    for lib in libs:
+        for t in lib['types']:
+            origin = lib['name'] + '.' + t['documentation']['name']
             for f in t['functions']:
-                name=f['documentation']['name']
-                if name in INFRA:
-                    interface['omitted_inherited_com_members'].append(name); continue
-                kind='event' if event else KINDS[f['invoke_kind']]
-                fid=tid+'.'+name+':'+KINDS[f['invoke_kind']]
-                description, description_source=describe(name,kind,tn,f['documentation']['text'])
-                ps=[parameter(p) for p in f['parameters']]
-                returned={'type':type_text(f['return_type']),'com_type':f['return_type'],
-                          'is_void':f['return_type']['kind']=='VT_VOID',
-                          'is_hresult_status':f['return_type']['kind']=='VT_HRESULT'}
-                params_text=', '.join('['+p['direction']+(', optional' if p['optional'] else '')+'] '+p['type']+' '+p['name'] for p in ps)
-                fn={'id':fid,'name':name,'interface':tid,'category':category,'kind':kind,
-                    'description':description,'description_source':description_source,
-                    'original_documentation':f['documentation']['text'],
-                    'signature':returned['type']+' '+tn+'.'+name+'('+params_text+')',
-                    'io':{'inputs':[p['name'] for p in ps if p['direction'] in {'in','inout'}],
-                          'outputs':[p['name'] for p in ps if p['direction'] in {'out','inout'}],
-                          'unspecified_direction':[p['name'] for p in ps if p['direction']=='unspecified'],
-                          'parameters':ps,'return':returned},
-                    'location':dict(loc,member=name,function_index=f['index']),
-                    'com':{'dispid':f['dispid'],'invoke_kind':f['invoke_kind'],'function_kind':f['function_kind'],
-                           'flags':f['flags'],'optional_parameter_count':f['optional_parameter_count'],
-                           'calling_convention':f['calling_convention'],
-                           'restricted':bool(f['flags_value'] & 1),'hidden':bool(f['flags_value'] & 64)},
-                    'validation':{'signature':'extracted_from_local_typelib','executed':False},
-                    'needs_additional_documentation':description_source=='signature_without_semantic_documentation' or not useful_doc(f['documentation']['text'],name)}
-                if event:
-                    fn['event_note']='Server callback to the sink; inputs are data received by the sink. Not an invocable business command.'
-                functions.append(fn); interface['functions'].append(fid); lib_functions.append(fid)
-            interfaces.append(interface)
-        elif t['kind']=='TKIND_ENUM':
-            enum_aliases=[at['documentation']['name'] for at in lib['types']
-                          if at['kind']=='TKIND_ALIAS' and at['alias_type'].get('name')==tn]
-            enums.append({'id':tid,'name':enum_aliases[0] if enum_aliases else tn,
-                          'internal_name':tn,'aliases':enum_aliases,'location':loc,
-                          'values':[{'name':v['documentation']['name'],'value':v['value'],
-                                     'type':type_text(v['type']),'original_description':v['documentation']['text']} for v in t['variables']]})
-        elif t['kind']=='TKIND_ALIAS':
-            aliases.append({'id':tid,'name':tn,'type':type_text(t['alias_type']),'com_type':t['alias_type'],'location':loc})
-        elif t['kind']=='TKIND_COCLASS':
-            classes.append({'id':tid,'name':tn,'category':category,'clsid':t['guid'],'location':loc,'com_flags':t['flags'],
-                            'interfaces':t['implemented_types'],
-                            'registration':[r for r in raw['registration'].get(t['guid'],[]) if r],
-                            'note':'A declared coclass is not necessarily creatable with CoCreateInstance; check its registration and flags.'})
-        else:
-            raise AssertionError('Uncatalogued type: '+t['kind'])
-    library['function_count']=len(lib_functions)
-    libraries.append(library)
+                if f['documentation']['name'] in INFRA:
+                    continue
+                targets = target_interfaces(f['return_type'])
+                for p in f['parameters']:
+                    if p['flags_value'] & 2:
+                        targets += target_interfaces(p['type'])
+                for target in targets:
+                    edges[origin].append((target, f['documentation']['name'], f['invoke_kind'], f['parameters']))
+    # Secondary interfaces that Control Expert clients obtain through QueryInterface.
+    secondary = {
+        'UnityProServer.IProject': ['UnityProServer.IProject2', 'PSRDtmLib.IProject3'],
+        'UnityProServer.IProject2': ['PSRDtmLib.IProject3'],
+        'UnityProServer.IConfiguration': ['PSRConfigurationLib.IConfiguration2'],
+        'UnityProServer.ISection': ['UnityProServer.ISection2', 'UnityProServer.ISFCSection'],
+    }
+    access = {k: {'expression': v, 'source': 'registry_and_type_graph', 'validated_at_runtime': False} for k, v in roots.items()}
+    queue = collections.deque(roots)
+    while queue:
+        origin = queue.popleft()
+        # Prefer existing-object lookup to collection mutation in example paths.
+        ordered_edges = sorted(edges[origin], key=lambda e: (0 if e[1] == 'Item' else 1 if e[2] == 'INVOKE_PROPERTYGET' else 3 if e[1].startswith(('Add', 'New', 'Create')) else 2))
+        for target, name, inv, ps in ordered_edges:
+            if target not in access:
+                ins = [p['name'] for p in ps if p['flags_value'] & 1]
+                call = name + ('(' + ', '.join('<' + p + '>' for p in ins) + ')' if inv == 'INVOKE_FUNC' or ins else '')
+                access[target] = {'expression': access[origin]['expression'] + '.' + call, 'source': 'registry_and_type_graph', 'validated_at_runtime': False}
+                queue.append(target)
+        for target in secondary.get(origin, []):
+            if target not in access:
+                interface_name = target.split('.')[-1]
+                access[target] = {'expression': access[origin]['expression'] + f'.QueryInterface(IID_{interface_name})',
+                                  'source': 'secondary_interface; verify_support_on_object', 'validated_at_runtime': False}
+                queue.append(target)
 
-# A setter may omit the name of the value argument. Keep the generated argN
-# explicit instead of guessing a parameter name from a different accessor.
-counts=collections.Counter(f['id'] for f in functions)
-assert all(c==1 for c in counts.values()), [k for k,v in counts.items() if v>1]
-fnids=set(counts)
-for iface in interfaces:
-    assert all(fid in fnids for fid in iface['functions'])
-    assert len(iface['functions']) + len(iface['omitted_inherited_com_members']) == type_by_name[tuple(iface['id'].split('.',1))]['declared_function_count']
-assert sum(t['declared_function_count'] for l in libs for t in l['types']) == len(functions) + sum(len(i['omitted_inherited_com_members']) for i in interfaces)
-assert sum(t['declared_variable_count'] for l in libs for t in l['types']) == sum(len(e['values']) for e in enums)
-assert not raw['discovery_failures'], raw['discovery_failures']
-catalog={
-    'schema_version':'2.0.0',
-    'title':f'EcoStruxure Control Expert {VERSION} API catalog',
-    'surveyed_on':datetime.now(timezone(timedelta(hours=-3))).date().isoformat(), 'primary_language':'en',
-    'product':{'name':'EcoStruxure Control Expert','installed_version':VERSION,
-               'directory':INSTALL_DIR,
-               'technology':'COM/UDE (Unity Developer’s Edition)',
-               'main_entry_point':'PSBroker.PServerBroker.1'},
-    'scope':{
-        'includes':f'Every specific member of the {len(libraries)} surveyed type libraries: methods, property accessors, events, interfaces, coclasses, aliases and enumerations. Includes detected secondary extensions and auxiliary libraries.',
-        'completeness':'Complete with respect to the libraries listed in this file. It does not guarantee every possible interface of every Control Expert version or optional component.',
-        'excludes':['Internal functions without COM metadata; arbitrary native DLL exports.',
-                    'Every third-party COM library installed by FDT/DTM.',
-                    'IEC EF/EFB/DFB blocks as if they were automation methods; their catalogs are reached through UnityProLibset and UnityProServer.',
-                    'Complete PLC protocol specifications (Modbus/UMAS) or XML exchange schemas.'],
-        'intentional_omissions':{'infrastructure_com_members':sorted(INFRA),
-                                 'reason':'Listed per interface but not repeated as business operations.'},
-        'documentation_status':'The original text of each type library is preserved; interpreted descriptions are marked. The signature does not specify the internal schema of every VARIANT nor every precondition.',
-        'support':'Private, internal and tests are categories derived from names. Technical detection does not establish an API publicly supported by Schneider.',
-        'validation':'Static metadata read with LoadTypeLibEx(REGKIND_NONE). Control Expert was not instantiated and no project or PLC operation was invoked.'},
-    'how_to_read':{
-        'functions':'Flat list; id = library.interface.member:accessor (method, get, put or putref). Getters and setters have separate entries. Callbacks of event interfaces have kind=event.',
-        'io':'inputs and outputs contain names; parameters keeps order, direction, COM type, optionality and default value when present. inout appears in both groups.',
-        'return':'The return declared by ITypeInfo. On dispatch interfaces it may be the logical Automation value; on vtable interfaces it may be HRESULT with the result travelling as an [out, retval] parameter.',
-        'types':'BSTR=Unicode string; LONG=32-bit COM integer; SHORT=16 bits; VARIANT_BOOL=COM boolean; VARIANT=dynamic value; SAFEARRAY=COM array; *=pointer. User-defined types include the library to avoid name collisions.',
-        'location':'Type library path or numbered DLL resource DLL\\n, GUID, type index, interface name and member. Indices are zero-based.',
-        'access':'Indicative path inferred from the registry and typed returns. <parameters> are placeholders; paths are not tested code. QueryInterface may be needed for secondary interfaces.',
-        'events':'Callbacks the client must implement; they are not automation commands.',
-        'documentation':'original_documentation is extracted from the vendor. description_source distinguishes type library text, name interpretation and absence of detailed semantics.',
-        'errors':'The type library has no exhaustive error contract. Check HRESULT/EXCEPINFO when invoking; no codes or JSON output schemas are invented.'},
-    'sources':[
-        {'type':'local_primary','description':'Schneider type libraries installed locally; sources, versions and hashes in libraries.'},
-        {'type':'local_primary','description':'COM registration in the Registry32 and Registry64 views, queried by the CLSID of the extracted coclasses.'},
-        {'type':'official_reference','title':'Unity Developer’s Edition — Schneider Electric',
-         'url':'https://www.se.com/sg/en/product-range/630-unity-developers-edition/'}],
-    'summary':{'libraries':len(libraries),'interfaces':len(interfaces),'functions_and_accessors':len(functions),
-               'by_kind':dict(collections.Counter(f['kind'] for f in functions)),
-               'by_category':dict(collections.Counter(f['category'] for f in functions)),
-               'enumerations':len(enums),'enumerated_values':sum(len(e['values']) for e in enums),
-               'aliases':len(aliases),'coclasses':len(classes),
-               'interfaces_with_access_path':sum(i['access']['expression'] is not None for i in interfaces),
-               'operations_pending_semantic_documentation':sum(f['needs_additional_documentation'] for f in functions)},
-    'libraries':libraries,'interfaces':interfaces,'functions':functions,'enumerations':enums,'aliases':aliases,'coclasses':classes,
-    'verification':{'extraction_errors':raw['discovery_failures'], 'unique_ids':True,
-                    'member_count_vs_typelibs':'matches', 'constant_count_vs_typelibs':'matches',
-                    'interface_function_references':'verified', 'business_invocations_performed':0},
-    'rebuild':{'step_1':'powershell -NoProfile -File scripts/extract_typelibs.ps1' if VERSION == '15.1' else f'powershell -NoProfile -File scripts/extract_typelibs.ps1 -Version {VERSION}',
-               'step_2':'python scripts/build_catalog.py' if VERSION == '15.1' else f'python scripts/build_catalog.py --version {VERSION}',
-               'requirements':f'Windows, Control Expert {VERSION} installed, Windows PowerShell with Add-Type and Python 3; no additional Python dependencies.'},
-}
-OUT.write_text(json.dumps(catalog,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-print(json.dumps({'file':str(OUT),'bytes':OUT.stat().st_size,'summary':catalog['summary']},ensure_ascii=False,indent=2))
+    for lib in libs:
+        ln = lib['name']
+        category, summary = LIB_INFO.get(ln, ('ude_extension', f'Type library {ln} detected in Control Expert {version}.'))
+        is_private = category in RESTRICTED_CATEGORIES
+        lib_functions = []
+        location = {'file': lib['path'], 'library': ln, 'library_guid': lib['guid'], 'library_version': lib['version']}
+        library = {'id': ln, 'description': summary, 'category': category, 'original_documentation': lib['documentation'],
+                   'location': lib['path'], 'equivalent_locations': [p for p in lib.get('alternate_paths', []) if p],
+                   'guid': lib['guid'], 'version': lib['version'], 'platform': lib['platform'], 'lcid': lib['lcid'],
+                   'file_sha256': resolve_file_sha256(lib),
+                   'public_support_confirmed': None,
+                   'support_warning': 'The name identifies a private, internal or test interface.' if is_private else 'Detected in the installation; presence in a type library does not guarantee contractual support from Schneider.'}
+        for t in lib['types']:
+            tn = t['documentation']['name']
+            tid = ln + '.' + tn
+            loc = dict(location, type_index=t['index'], type=tn, type_guid=t['guid'])
+            if t['kind'] in {'TKIND_INTERFACE', 'TKIND_DISPATCH'}:
+                # IIOEvents and ITimerEvents are project collections, not callbacks.
+                event = t['guid'] in event_guids or tn in {'IPSRApplicationEvents', 'IPSEConnectorEvents'}
+                interface = {'id': tid, 'name': tn, 'guid': t['guid'], 'category': category,
+                             'original_description': t['documentation']['text'], 'com_type': t['kind'],
+                             'com_flags': t['flags'], 'location': loc, 'base_interfaces': t['implemented_types'],
+                             'is_event_interface': event,
+                             'access': access.get(tid, {'expression': None, 'source': 'no_typed_path_from_a_registered_coclass',
+                                                        'note': 'Obtain the object through another contract or implement an event sink.'}),
+                             'functions': [], 'omitted_inherited_com_members': []}
+                for f in t['functions']:
+                    name = f['documentation']['name']
+                    if name in INFRA:
+                        interface['omitted_inherited_com_members'].append(name)
+                        continue
+                    kind = 'event' if event else KINDS[f['invoke_kind']]
+                    fid = tid + '.' + name + ':' + KINDS[f['invoke_kind']]
+                    description, description_source = describe(name, kind, tn, f['documentation']['text'])
+                    ps = [parameter(p) for p in f['parameters']]
+                    returned = {'type': type_text(f['return_type']), 'com_type': f['return_type'],
+                                'is_void': f['return_type']['kind'] == 'VT_VOID',
+                                'is_hresult_status': f['return_type']['kind'] == 'VT_HRESULT'}
+                    params_text = ', '.join('[' + p['direction'] + (', optional' if p['optional'] else '') + '] ' + p['type'] + ' ' + p['name'] for p in ps)
+                    fn = {'id': fid, 'name': name, 'interface': tid, 'category': category, 'kind': kind,
+                          'description': description, 'description_source': description_source,
+                          'original_documentation': f['documentation']['text'],
+                          'signature': returned['type'] + ' ' + tn + '.' + name + '(' + params_text + ')',
+                          'io': {'inputs': [p['name'] for p in ps if p['direction'] in {'in', 'inout'}],
+                                 'outputs': [p['name'] for p in ps if p['direction'] in {'out', 'inout'}],
+                                 'unspecified_direction': [p['name'] for p in ps if p['direction'] == 'unspecified'],
+                                 'parameters': ps, 'return': returned},
+                          'location': dict(loc, member=name, function_index=f['index']),
+                          'com': {'dispid': f['dispid'], 'invoke_kind': f['invoke_kind'], 'function_kind': f['function_kind'],
+                                  'flags': f['flags'], 'optional_parameter_count': f['optional_parameter_count'],
+                                  'calling_convention': f['calling_convention'],
+                                  'restricted': bool(f['flags_value'] & 1), 'hidden': bool(f['flags_value'] & 64)},
+                          'validation': {'signature': 'extracted_from_local_typelib', 'executed': False},
+                          'needs_additional_documentation': description_source == 'signature_without_semantic_documentation' or not useful_doc(f['documentation']['text'], name)}
+                    if event:
+                        fn['event_note'] = 'Server callback to the sink; inputs are data received by the sink. Not an invocable business command.'
+                    functions.append(fn)
+                    interface['functions'].append(fid)
+                    lib_functions.append(fid)
+                interfaces.append(interface)
+            elif t['kind'] == 'TKIND_ENUM':
+                enum_aliases = [at['documentation']['name'] for at in lib['types']
+                                if at['kind'] == 'TKIND_ALIAS' and at['alias_type'].get('name') == tn]
+                enums.append({'id': tid, 'name': enum_aliases[0] if enum_aliases else tn,
+                              'internal_name': tn, 'aliases': enum_aliases, 'location': loc,
+                              'values': [{'name': v['documentation']['name'], 'value': v['value'],
+                                          'type': type_text(v['type']), 'original_description': v['documentation']['text']} for v in t['variables']]})
+            elif t['kind'] == 'TKIND_ALIAS':
+                aliases.append({'id': tid, 'name': tn, 'type': type_text(t['alias_type']), 'com_type': t['alias_type'], 'location': loc})
+            elif t['kind'] == 'TKIND_COCLASS':
+                classes.append({'id': tid, 'name': tn, 'category': category, 'clsid': t['guid'], 'location': loc, 'com_flags': t['flags'],
+                                'interfaces': t['implemented_types'],
+                                'registration': [r for r in raw.get('registration', {}).get(t['guid'], []) if r],
+                                'note': 'A declared coclass is not necessarily creatable with CoCreateInstance; check its registration and flags.'})
+            else:
+                raise AssertionError('Uncatalogued type: ' + t['kind'])
+        library['function_count'] = len(lib_functions)
+        libraries.append(library)
+
+    # A setter may omit the name of the value argument. Keep the generated argN
+    # explicit instead of guessing a parameter name from a different accessor.
+    counts = collections.Counter(f['id'] for f in functions)
+    assert all(c == 1 for c in counts.values()), [k for k, v in counts.items() if v > 1]
+    fnids = set(counts)
+    for iface in interfaces:
+        assert all(fid in fnids for fid in iface['functions'])
+        assert len(iface['functions']) + len(iface['omitted_inherited_com_members']) == type_by_name[tuple(iface['id'].split('.', 1))]['declared_function_count']
+    assert sum(t['declared_function_count'] for l in libs for t in l['types']) == len(functions) + sum(len(i['omitted_inherited_com_members']) for i in interfaces)
+    assert sum(t['declared_variable_count'] for l in libs for t in l['types']) == sum(len(e['values']) for e in enums)
+    mandatory_failures, optional_misses = split_discovery_failures(raw)
+    assert not mandatory_failures, mandatory_failures
+
+    return {
+        'schema_version': '2.0.0',
+        'title': f'EcoStruxure Control Expert {version} API catalog',
+        'surveyed_on': resolve_surveyed_on(), 'primary_language': 'en',
+        'product': {'name': 'EcoStruxure Control Expert', 'installed_version': version,
+                    'directory': install_dir,
+                    'technology': 'COM/UDE (Unity Developer’s Edition)',
+                    'main_entry_point': 'PSBroker.PServerBroker.1'},
+        'scope': {
+            'includes': f'Every specific member of the {len(libraries)} surveyed type libraries: methods, property accessors, events, interfaces, coclasses, aliases and enumerations. Includes detected secondary extensions and auxiliary libraries.',
+            'completeness': 'Complete with respect to the libraries listed in this file. It does not guarantee every possible interface of every Control Expert version or optional component.',
+            'excludes': ['Internal functions without COM metadata; arbitrary native DLL exports.',
+                         'Every third-party COM library installed by FDT/DTM.',
+                         'IEC EF/EFB/DFB blocks as if they were automation methods; their catalogs are reached through UnityProLibset and UnityProServer.',
+                         'Complete PLC protocol specifications (Modbus/UMAS) or XML exchange schemas.'],
+            'intentional_omissions': {'infrastructure_com_members': sorted(INFRA),
+                                      'reason': 'Listed per interface but not repeated as business operations.'},
+            'documentation_status': 'The original text of each type library is preserved; interpreted descriptions are marked. The signature does not specify the internal schema of every VARIANT nor every precondition.',
+            'support': 'Private, internal and tests are categories derived from names. Technical detection does not establish an API publicly supported by Schneider.',
+            'validation': 'Static metadata read with LoadTypeLibEx(REGKIND_NONE). Control Expert was not instantiated and no project or PLC operation was invoked.'},
+        'how_to_read': {
+            'functions': 'Flat list; id = library.interface.member:accessor (method, get, put or putref). Getters and setters have separate entries. Callbacks of event interfaces have kind=event.',
+            'io': 'inputs and outputs contain names; parameters keeps order, direction, COM type, optionality and default value when present. inout appears in both groups.',
+            'return': 'The return declared by ITypeInfo. On dispatch interfaces it may be the logical Automation value; on vtable interfaces it may be HRESULT with the result travelling as an [out, retval] parameter.',
+            'types': 'BSTR=Unicode string; LONG=32-bit COM integer; SHORT=16 bits; VARIANT_BOOL=COM boolean; VARIANT=dynamic value; SAFEARRAY=COM array; *=pointer. User-defined types include the library to avoid name collisions.',
+            'location': 'Type library path or numbered DLL resource DLL\\n, GUID, type index, interface name and member. Indices are zero-based.',
+            'access': 'Indicative path inferred from the registry and typed returns. <parameters> are placeholders; paths are not tested code. QueryInterface may be needed for secondary interfaces.',
+            'events': 'Callbacks the client must implement; they are not automation commands.',
+            'documentation': 'original_documentation is extracted from the vendor. description_source distinguishes type library text, name interpretation and absence of detailed semantics.',
+            'errors': 'The type library has no exhaustive error contract. Check HRESULT/EXCEPINFO when invoking; no codes or JSON output schemas are invented.'},
+        'sources': [
+            {'type': 'local_primary', 'description': 'Schneider type libraries installed locally; sources, versions and hashes in libraries.'},
+            {'type': 'local_primary', 'description': 'COM registration in the Registry32 and Registry64 views, queried by the CLSID of the extracted coclasses.'},
+            {'type': 'official_reference', 'title': 'Unity Developer’s Edition — Schneider Electric',
+             'url': 'https://www.se.com/sg/en/product-range/630-unity-developers-edition/'}],
+        'summary': {'libraries': len(libraries), 'interfaces': len(interfaces), 'functions_and_accessors': len(functions),
+                    'by_kind': dict(collections.Counter(f['kind'] for f in functions)),
+                    'by_category': dict(collections.Counter(f['category'] for f in functions)),
+                    'enumerations': len(enums), 'enumerated_values': sum(len(e['values']) for e in enums),
+                    'aliases': len(aliases), 'coclasses': len(classes),
+                    'interfaces_with_access_path': sum(i['access']['expression'] is not None for i in interfaces),
+                    'operations_pending_semantic_documentation': sum(f['needs_additional_documentation'] for f in functions)},
+        'libraries': libraries, 'interfaces': interfaces, 'functions': functions, 'enumerations': enums, 'aliases': aliases, 'coclasses': classes,
+        'verification': {'extraction_errors': mandatory_failures,
+                         'optional_resource_misses': optional_misses,
+                         'unique_ids': True,
+                         'member_count_vs_typelibs': 'matches', 'constant_count_vs_typelibs': 'matches',
+                         'interface_function_references': 'verified', 'business_invocations_performed': 0},
+        'rebuild': {'step_1': 'powershell -NoProfile -File scripts/extract_typelibs.ps1' if version == '15.1' else f'powershell -NoProfile -File scripts/extract_typelibs.ps1 -Version {version}',
+                    'step_2': 'python scripts/build_catalog.py' if version == '15.1' else f'python scripts/build_catalog.py --version {version}',
+                    'requirements': f'Windows, Control Expert {version} installed, Windows PowerShell with Add-Type and Python 3; no additional Python dependencies.'},
+    }
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    version = args.version
+    slug = _version_slug(version)
+    temp_dir = Path(os.environ.get('TEMP') or tempfile.gettempdir())
+    default_raw = temp_dir / ('controlexpert_typelibs_raw.json' if version == '15.1' else f'controlexpert_{slug}_typelibs_raw.json')
+    default_out = ROOT / ('control_expert_api_catalog.json' if version == '15.1' else f'control_expert_{slug}_api_catalog.json')
+    raw_path = Path(args.input_path or args.raw_pos) if (args.input_path or args.raw_pos) else default_raw
+    out_path = Path(args.output_path or args.out_pos) if (args.output_path or args.out_pos) else default_out
+    raw = json.loads(raw_path.read_text(encoding='utf-8-sig'))
+    install_dir = args.install_dir or raw.get('install_dir') or rf'C:\Program Files (x86)\Schneider Electric\Control Expert {version}'
+    catalog = build_catalog(raw, version, install_dir)
+    out_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps({'file': str(out_path), 'bytes': out_path.stat().st_size, 'summary': catalog['summary']}, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()

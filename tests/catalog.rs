@@ -1,29 +1,99 @@
 use controlexpert_com_mcp::{
     catalog::Catalog,
-    versions::{Profile, ProfileMatch, discover_installations},
+    versions::{
+        DEFAULT_PROFILE, Profile, ProfileMatch, discover_installations,
+        discovery::{
+            BinaryVersion, Installation, compare_version_strings, expand_env_vars_with,
+            infer_version_from_binary, sort_installations,
+        },
+        v15_1,
+    },
 };
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 fn catalog() -> Catalog {
     Catalog::load(Profile::select("15.1").unwrap()).unwrap()
 }
+
 #[test]
 fn catalog_is_complete_and_interfaces_exist() {
-    let c = catalog();
-    assert_eq!(c.operations.len(), 1277);
-    assert_eq!(c.interfaces.len(), 120);
-    for op in c.operations.values() {
-        assert!(c.interfaces.contains_key(&op.interface));
+    let profiles = Profile::all();
+    assert!(!profiles.is_empty());
+    for profile in profiles {
+        let c = Catalog::load(profile.clone()).unwrap();
+        assert!(!c.operations.is_empty(), "profile {}", profile.version);
+        assert!(!c.interfaces.is_empty(), "profile {}", profile.version);
+        for op in c.operations.values() {
+            assert!(
+                c.interfaces.contains_key(&op.interface),
+                "profile {} op {} missing interface {}",
+                profile.version,
+                op.id,
+                op.interface
+            );
+        }
+
+        // Verify every COM quirk configured on the profile resolves in its embedded catalog.
+        let com = profile.com;
+        assert!(
+            c.coclass(com.broker_class).is_ok(),
+            "missing broker_class {}",
+            com.broker_class
+        );
+        assert!(
+            c.coclass(com.server_class).is_ok(),
+            "missing server_class {}",
+            com.server_class
+        );
+        for class_id in com.bootstrap_classes {
+            assert!(
+                c.coclass(class_id).is_ok(),
+                "missing bootstrap_class {class_id}"
+            );
+        }
+        for class_id in com.direct_activation_blocked_classes {
+            assert!(
+                c.coclass(class_id).is_ok(),
+                "missing blocked class {class_id}"
+            );
+        }
+        for iface in com.bootstrap_interfaces {
+            assert!(
+                c.interface(iface).is_ok(),
+                "missing bootstrap_interface {iface}"
+            );
+        }
+        assert!(c.interface(com.broker_interface).is_ok());
+        assert!(c.interface(com.application_interface).is_ok());
+        for op_id in [
+            com.open_application_op,
+            com.new_application_op,
+            com.app_version_get_op,
+            com.app_is_visible_get_op,
+            com.app_project_get_op,
+            com.app_select_target_get_op,
+            com.app_target_connection_close_op,
+            com.display_start_op,
+        ] {
+            assert!(c.operation(op_id).is_ok(), "missing op {op_id}");
+        }
+
+        if profile.version == "15.1" {
+            assert_eq!(c.operations.len(), 1277);
+            assert_eq!(c.interfaces.len(), 120);
+            assert_eq!(
+                c.operations
+                    .values()
+                    .filter(|op| op.kind == "event")
+                    .count(),
+                54
+            );
+        }
     }
-    assert_eq!(
-        c.operations
-            .values()
-            .filter(|op| op.kind == "event")
-            .count(),
-        54
-    );
 }
+
 #[test]
 fn validate_named_arguments_and_optional_defaults() {
     let c = catalog();
@@ -62,6 +132,7 @@ fn validate_named_arguments_and_optional_defaults() {
         .is_err()
     );
 }
+
 #[test]
 fn enum_aliases_and_event_collections() {
     let c = catalog();
@@ -89,6 +160,7 @@ fn enum_aliases_and_event_collections() {
         .is_err()
     );
 }
+
 #[test]
 fn version_is_exact_not_a_prefix() {
     let p = Profile::select("15.1").unwrap();
@@ -98,7 +170,7 @@ fn version_is_exact_not_a_prefix() {
     for invalid in ["15.10", "15.2", "16.1", "unknown version"] {
         assert!(!p.accepts_runtime_version(invalid), "{invalid}");
     }
-    assert!(Profile::select("16.0").is_err());
+    assert!(Profile::select("99.9").is_err());
 }
 
 #[test]
@@ -107,9 +179,9 @@ fn generic_accepts_runtime_version_on_synthetic_profile() {
         version: "16.0",
         major: 16,
         minor: 0,
-        broker_progid: "PSBroker.PServerBroker.1",
         install_dir: r"C:\Program Files (x86)\Schneider Electric\Control Expert 16.0",
         catalog_json: "{}",
+        com: v15_1::COM_QUIRKS,
     };
     for valid in ["16.0", "V16.0 - 999", "16.00.1.0"] {
         assert!(p.accepts_runtime_version(valid), "{valid}");
@@ -122,8 +194,10 @@ fn generic_accepts_runtime_version_on_synthetic_profile() {
 #[test]
 fn supported_versions_and_profile_resolve_contract() {
     let supported = Profile::supported_versions();
-    assert_eq!(supported, &["15.1"]);
-    assert_eq!(Profile::all().len(), supported.len());
+    assert!(supported.contains(&"15.1"));
+    assert!(supported.contains(&DEFAULT_PROFILE.version));
+    let all_versions: Vec<&str> = Profile::all().into_iter().map(|p| p.version).collect();
+    assert_eq!(supported, all_versions.as_slice());
 
     let (auto_profile, auto_match) = Profile::resolve("auto").unwrap();
     assert!(supported.contains(&auto_profile.version));
@@ -139,15 +213,102 @@ fn supported_versions_and_profile_resolve_contract() {
     let (upper_auto, _) = Profile::resolve("AUTO").unwrap();
     assert_eq!(upper_auto.version, auto_profile.version);
 
-    let (exact, exact_match) = Profile::resolve("15.1").unwrap();
-    assert_eq!(exact.version, "15.1");
-    assert_eq!((exact.major, exact.minor), (15, 1));
-    assert_eq!(exact_match, ProfileMatch::Exact);
+    for profile in Profile::all() {
+        let (exact, exact_match) = Profile::resolve(profile.version).unwrap();
+        assert_eq!(exact.version, profile.version);
+        assert_eq!((exact.major, exact.minor), (profile.major, profile.minor));
+        assert_eq!(exact_match, ProfileMatch::Exact);
+    }
 
-    let err = Profile::resolve("15.2").unwrap_err();
+    let err = Profile::resolve("99.9").unwrap_err();
     assert_eq!(err.code, "unsupported_version");
     assert!(err.message.contains("15.1"));
 }
+
+#[test]
+fn discovery_version_sorting_env_expansion_and_fixed_build_non_fallback() {
+    // 1. Numeric version sorting: "16.0" must sort after "9.1" and "15.10" after "15.2".
+    assert!(compare_version_strings("9.1", "16.0").is_lt());
+    assert!(compare_version_strings("15.2", "15.10").is_lt());
+    assert!(compare_version_strings("16.0", "unknown").is_lt());
+
+    let mk = |ver: &str| Installation {
+        version: ver.to_owned(),
+        install_dir: PathBuf::from(format!(r"C:\CE\{ver}")),
+        pserver_dll: PathBuf::from(format!(r"C:\CE\{ver}\pserver.dll")),
+        pserver_version: None,
+        xsd_count: 0,
+        source: "filesystem".to_owned(),
+    };
+    let mut installs = vec![
+        mk("16.0"),
+        mk("unknown"),
+        mk("9.1"),
+        mk("15.10"),
+        mk("15.2"),
+        mk("15.1"),
+    ];
+    sort_installations(&mut installs);
+    let ordered: Vec<&str> = installs.iter().map(|i| i.version.as_str()).collect();
+    assert_eq!(
+        ordered,
+        vec!["9.1", "15.1", "15.2", "15.10", "16.0", "unknown"]
+    );
+
+    // 2. REG_EXPAND_SZ environment variable expansion helper.
+    let env_lookup = |name: &str| match name.to_ascii_lowercase().as_str() {
+        "programfiles(x86)" => Some(r"C:\Program Files (x86)".to_owned()),
+        "programfiles" => Some(r"C:\Program Files".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        expand_env_vars_with(
+            r"%ProgramFiles(x86)%\Schneider Electric\Control Expert 16.0",
+            env_lookup
+        ),
+        r"C:\Program Files (x86)\Schneider Electric\Control Expert 16.0"
+    );
+    assert_eq!(
+        expand_env_vars_with(r"%ProgramFiles%\Schneider Electric\CE", env_lookup),
+        r"C:\Program Files\Schneider Electric\CE"
+    );
+    assert_eq!(
+        expand_env_vars_with(r"%UNSET_VAR%\Schneider", env_lookup),
+        r"%UNSET_VAR%\Schneider"
+    );
+
+    // 3. Never infer commercial CE version from internal VS_FIXEDFILEINFO build number 22.2.12.0.
+    let internal_fixed_only = BinaryVersion {
+        product_version: None,
+        fixed_version: Some("22.2.12.0".to_owned()),
+    };
+    assert_eq!(internal_fixed_only.commercial_version(), None);
+    assert_eq!(
+        infer_version_from_binary(
+            Some(&internal_fixed_only),
+            Path::new(r"C:\Program Files (x86)\Schneider Electric\Control Expert 15.1"),
+            None,
+        ),
+        "15.1"
+    );
+    assert_eq!(
+        infer_version_from_binary(
+            Some(&internal_fixed_only),
+            Path::new(r"D:\CustomInstall\CE"),
+            Some("V15.2"),
+        ),
+        "15.2"
+    );
+    assert_eq!(
+        infer_version_from_binary(
+            Some(&internal_fixed_only),
+            Path::new(r"D:\CustomInstall\CE"),
+            None,
+        ),
+        "unknown"
+    );
+}
+
 #[test]
 fn search_paginates_without_losing_contract_identity() {
     let c = catalog();

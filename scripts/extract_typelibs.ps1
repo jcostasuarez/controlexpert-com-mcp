@@ -4,18 +4,43 @@ param(
     [Alias('OutputPath')]
     [string]$OutFile = ""
 )
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-    $InstallDir = "C:\Program Files (x86)\Schneider Electric\Control Expert $Version"
+    $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+    if ([string]::IsNullOrWhiteSpace($pf86)) {
+        $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles')
+    }
+    if ([string]::IsNullOrWhiteSpace($pf86)) {
+        $pf86 = 'C:\Program Files (x86)'
+    }
+    $InstallDir = Join-Path $pf86 "Schneider Electric\Control Expert $Version"
 }
+
+if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+    [Console]::Error.WriteLine("ERROR: Control Expert $Version installation directory not found: $InstallDir")
+    exit 1
+}
+$pserverDll = Join-Path $InstallDir 'pserver.dll'
+if (-not (Test-Path -LiteralPath $pserverDll -PathType Leaf)) {
+    [Console]::Error.WriteLine("ERROR: Expected server binary not found in ${InstallDir}: $pserverDll")
+    exit 1
+}
+
 if ([string]::IsNullOrWhiteSpace($OutFile)) {
+    $tempRoot = [Environment]::GetEnvironmentVariable('TEMP')
+    if ([string]::IsNullOrWhiteSpace($tempRoot)) {
+        $tempRoot = [System.IO.Path]::GetTempPath()
+    }
     if ($Version -eq "15.1") {
-        $OutFile = Join-Path $env:TEMP 'controlexpert_typelibs_raw.json'
+        $OutFile = Join-Path $tempRoot 'controlexpert_typelibs_raw.json'
     } else {
         $slug = ($Version -replace '[^0-9A-Za-z]+', '_').Trim('_')
-        $OutFile = Join-Path $env:TEMP "controlexpert_${slug}_typelibs_raw.json"
+        $OutFile = Join-Path $tempRoot "controlexpert_${slug}_typelibs_raw.json"
     }
 }
+
 # Reads type metadata only: does not instantiate Control Expert or connect to a PLC.
 Add-Type -TypeDefinition @'
 using System;
@@ -108,37 +133,145 @@ public static class TypeLibReader {
  }
 }
 '@
+
 $base = $InstallDir
-$shared = 'C:\Program Files (x86)\Common Files\Schneider Electric Shared\Tlb'
-$paths = @('PSBroker.tlb','PServer.tlb','PSExe.tlb','PSNotify.tlb','PSRDtm.tlb','LibsetServer.tlb','SecurityServer.tlb','SecurityServerInternal.tlb','UnityFdtCatalogServer.tlb') | ForEach-Object { Join-Path $shared $_ }
-$paths += @((Join-Path $base 'PLC_Simulator\Logger.tlb'), (Join-Path $base 'CsConfigMgr.tlb'))
-# Additional embedded type libraries are exposed as numbered resources.
-$paths += 1..8 | ForEach-Object { (Join-Path $base 'pserver.dll') + '\' + $_ }
-$libs = @(); $failures = @(); $seen = @{}
-foreach ($path in $paths) {
- try {
-  $lib = [TypeLibReader]::Read($path)
-  $key = $lib['guid'] + ':' + $lib['version']
-  if (-not $seen.ContainsKey($key)) { $libs += $lib; $seen[$key]=$lib }
-  else { $seen[$key]['alternate_paths'] = @($seen[$key]['alternate_paths']) + $path }
- } catch { $failures += @{ path=$path; error=$_.Exception.Message } }
+$commonCandidates = @(
+    [Environment]::GetEnvironmentVariable('CommonProgramFiles(x86)'),
+    [Environment]::GetEnvironmentVariable('CommonProgramFiles')
+) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+
+$shared = $null
+foreach ($commonRoot in $commonCandidates) {
+    $candidate = Join-Path $commonRoot 'Schneider Electric Shared\Tlb'
+    if (Test-Path -LiteralPath $candidate -PathType Container) {
+        $shared = $candidate
+        break
+    }
 }
+if ($null -eq $shared) {
+    $fallbackCommon = if (@($commonCandidates).Count -gt 0) { @($commonCandidates)[0] } else { 'C:\Program Files (x86)\Common Files' }
+    $shared = Join-Path $fallbackCommon 'Schneider Electric Shared\Tlb'
+}
+
+$mandatoryPaths = @(
+    'PSBroker.tlb',
+    'PServer.tlb',
+    'PSExe.tlb',
+    'PSNotify.tlb',
+    'PSRDtm.tlb',
+    'LibsetServer.tlb',
+    'SecurityServer.tlb',
+    'SecurityServerInternal.tlb',
+    'UnityFdtCatalogServer.tlb'
+) | ForEach-Object { Join-Path $shared $_ }
+$mandatoryPaths += @(
+    (Join-Path $base 'PLC_Simulator\Logger.tlb'),
+    (Join-Path $base 'CsConfigMgr.tlb')
+)
+
+# Additional embedded type libraries are exposed as optional numbered resources on pserver.dll.
+$optionalResourcePaths = @(1..8 | ForEach-Object { "$pserverDll\$_" })
+
+$libs = @()
+$failures = @()
+$optionalMisses = @()
+$seen = @{}
+$hashCache = @{}
+
+function Get-CachedFileSha256([string]$TlbPath) {
+    $realFile = $TlbPath -replace '\\\d+$', ''
+    if (-not $hashCache.ContainsKey($realFile)) {
+        if (Test-Path -LiteralPath $realFile -PathType Leaf) {
+            $hashCache[$realFile] = (Get-FileHash -LiteralPath $realFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        } else {
+            $hashCache[$realFile] = $null
+        }
+    }
+    return $hashCache[$realFile]
+}
+
+function Add-ExtractedLib([string]$Path, [bool]$Optional) {
+    try {
+        $lib = [TypeLibReader]::Read($Path)
+        $sha256 = Get-CachedFileSha256 $Path
+        if ($null -ne $sha256) {
+            $lib['file_sha256'] = $sha256
+        }
+        $key = $lib['guid'] + ':' + $lib['version']
+        if (-not $seen.ContainsKey($key)) {
+            $script:libs += $lib
+            $seen[$key] = $lib
+        } else {
+            if ($seen[$key].ContainsKey('alternate_paths')) {
+                $seen[$key]['alternate_paths'] = @($seen[$key]['alternate_paths']) + $Path
+            } else {
+                $seen[$key]['alternate_paths'] = @($Path)
+            }
+        }
+    } catch {
+        $entry = @{ path = $Path; error = $_.Exception.Message }
+        if ($Optional) {
+            $script:optionalMisses += $entry
+        } else {
+            $script:failures += $entry
+        }
+    }
+}
+
+foreach ($path in $mandatoryPaths) {
+    Add-ExtractedLib -Path $path -Optional:$false
+}
+foreach ($path in $optionalResourcePaths) {
+    Add-ExtractedLib -Path $path -Optional:$true
+}
+
 $registration = @{}
-foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32,[Microsoft.Win32.RegistryView]::Registry64)) {
- $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot,$view)
- foreach ($lib in $libs) { foreach ($type in $lib['types']) { if ($type['kind'] -eq 'TKIND_COCLASS') {
-  $id=$type['guid']; $key=$root.OpenSubKey("CLSID\$id")
-  if ($null -ne $key) {
-   $values=@{view=$view.ToString()}
-   foreach ($child in @('ProgID','VersionIndependentProgID','LocalServer32','InprocServer32','TypeLib')) {
-    $sub=$key.OpenSubKey($child)
-    if ($null -ne $sub) { $values[$child]=$sub.GetValue(''); $sub.Dispose() }
-   }
-   $registration[$id] = @($registration[$id]) + $values
-   $key.Dispose()
-  }
- } } }
- $root.Dispose()
+foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, $view)
+    try {
+        foreach ($lib in $libs) {
+            foreach ($type in $lib['types']) {
+                if ($type['kind'] -eq 'TKIND_COCLASS') {
+                    $id = $type['guid']
+                    $key = $root.OpenSubKey("CLSID\$id")
+                    if ($null -ne $key) {
+                        try {
+                            $values = @{ view = $view.ToString() }
+                            foreach ($child in @('ProgID', 'VersionIndependentProgID', 'LocalServer32', 'InprocServer32', 'TypeLib')) {
+                                $sub = $key.OpenSubKey($child)
+                                if ($null -ne $sub) {
+                                    try {
+                                        $values[$child] = $sub.GetValue('')
+                                    } finally {
+                                        $sub.Dispose()
+                                    }
+                                }
+                            }
+                            if ($registration.ContainsKey($id)) {
+                                $registration[$id] = @($registration[$id]) + $values
+                            } else {
+                                $registration[$id] = @($values)
+                            }
+                        } finally {
+                            $key.Dispose()
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        $root.Dispose()
+    }
 }
-@{version=$Version; install_dir=$base; libraries=$libs; discovery_failures=$failures; registration=$registration} | ConvertTo-Json -Depth 80 | Set-Content -LiteralPath $OutFile -Encoding utf8
-Write-Output "Extracted $($libs.Count) libraries for Control Expert $Version; $($failures.Count) unavailable resource candidates. Output: $OutFile"
+
+@{
+    version = $Version
+    install_dir = $base
+    shared_tlb_dir = $shared
+    libraries = $libs
+    discovery_failures = $failures
+    optional_resource_misses = $optionalMisses
+    registration = $registration
+} | ConvertTo-Json -Depth 80 | Set-Content -LiteralPath $OutFile -Encoding utf8
+
+Write-Output "Extracted $($libs.Count) libraries for Control Expert $Version ($($failures.Count) mandatory failures, $($optionalMisses.Count) unavailable optional resource candidates). Output: $OutFile"
