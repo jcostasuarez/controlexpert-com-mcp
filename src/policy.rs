@@ -280,6 +280,7 @@ fn category_restriction(category: &str) -> Restriction {
 pub fn is_ui_entry(op: &Operation) -> bool {
     op.name.starts_with("Display") || op.name == "SetDisplayPosition"
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn viewer_blocked(op: &Operation) -> Error {
     let mut error = Error::new(
         "operation_blocked",

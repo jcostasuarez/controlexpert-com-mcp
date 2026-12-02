@@ -400,11 +400,11 @@ fn lexical_clean(path: &Path) -> PathBuf {
 }
 
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
+        if a == b {
+            return true;
+        }
         fn norm_win(p: &Path) -> String {
             let s = p.to_string_lossy();
             let stripped = s
@@ -418,7 +418,7 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 

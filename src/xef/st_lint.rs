@@ -375,10 +375,7 @@ pub fn is_builtin_func(name: &str) -> bool {
     if let Some(dst) = up.strip_prefix("TO_") {
         return is_iec_conv_type(dst);
     }
-    if up.ends_with("_BIT") && up.len() > 4 {
-        return true;
-    }
-    false
+    up.ends_with("_BIT") && up.len() > 4
 }
 
 pub fn is_iec_keyword(name: &str) -> bool {
@@ -429,10 +426,7 @@ pub fn is_builtin_type(type_name: &str) -> bool {
         }
         return false;
     }
-    if is_ioddt_type(&up) {
-        return true;
-    }
-    false
+    is_ioddt_type(&up)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
