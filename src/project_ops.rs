@@ -3,6 +3,7 @@
 use crate::{
     com_scope::ComScope,
     error::{Error, Result},
+    messages::read_messages,
     session::ComSession,
     xef,
 };
@@ -278,8 +279,20 @@ pub async fn project_analyze(session: &ComSession, p: ProjectAnalyzeParams) -> R
     let res = async {
         // Control Expert refuses to analyze a project opened for reading (0xA8A72712).
         let proj = scope.project(&p.handle, p.project.as_deref(), true).await?;
-        let analyze_return = scope.call(&proj, PROJECT_ANALYZE, &[]).await?;
+        let analyzed = scope.call(&proj, PROJECT_ANALYZE, &[]).await;
         let mut errors = Vec::new();
+        let messages = capture_field(
+            "messages",
+            read_messages(&mut scope, &p.handle).await,
+            &mut errors,
+        )
+        .unwrap_or_default();
+        // A project with errors is a result of the analysis, not a failure of the tool.
+        let ok = match &analyzed {
+            Ok(_) => true,
+            Err(_) if messages.iter().any(|m| m.severity == "error") => false,
+            Err(e) => return Err(e.clone()),
+        };
         let build_state = capture_field(
             "build_state",
             scope.call(&proj, PROJECT_BUILD_STATE, &[]).await,
@@ -287,7 +300,8 @@ pub async fn project_analyze(session: &ComSession, p: ProjectAnalyzeParams) -> R
         );
         let mut out = json!({
             "analyzed": true,
-            "return": analyze_return,
+            "ok": ok,
+            "messages": messages,
             "build_state": build_state
         });
         if !errors.is_empty() {

@@ -1,6 +1,7 @@
 //! Online COM/UDE session, project helper, and generic API invocation MCP tools.
 
 use crate::{
+    check::{ProjectCheckParams, project_check},
     config::is_strictly_absolute,
     error::Error,
     project_ops::{
@@ -54,7 +55,7 @@ impl Server {
     }
 
     #[rmcp::tool(
-        description = "High-level COM helper: runs IProject.Analyze on the open project (always allowed by policy) and returns the updated build state. Takes write access and gives it back; pass `project` if you already hold a write-access IProject handle.",
+        description = "High-level COM helper: runs IProject.Analyze on the open project (always allowed by policy) and returns ok, the errors and warnings of Control Expert with their section, line and code, and the updated build state. Takes write access and gives it back; pass `project` if you already hold a write-access IProject handle.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn ce_project_analyze(
@@ -69,6 +70,24 @@ impl Server {
                 project_ops::project_analyze(&self.session, p),
             )
             .await,
+        )
+    }
+
+    #[rmcp::tool(
+        description = "Takes a .ZEF/.XEF project file through Control Expert and back in one call: validates it, imports it in a new headless session, analyzes, builds, exports it again and compares the export with the file. ok=true means no errors and the same logic; otherwise steps, messages (section, line, code) and comparison say what failed or what Control Expert dropped. Only reads the file, closes its session and never connects to a PLC or the simulator. Takes about 20 to 60 seconds.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn ce_project_check(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<ProjectCheckParams>,
+    ) -> CallToolResult {
+        self.result(
+            run_async_with_ctx(&ctx, "ce_project_check", project_check(&self.session, p)).await,
         )
     }
 

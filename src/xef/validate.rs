@@ -154,7 +154,7 @@ pub const DIAGNOSTIC_CODES: &[DiagnosticCode] = &[
         code: "CE2020",
         area: "Blocks",
         severities: &["error"],
-        meaning: "Pin or wire that the block does not have: Control Expert drops the pin, or the whole section if it is a wire, without an error",
+        meaning: "Pin or wire that the block does not have: Control Expert imports the file without an error and drops the pin, or cannot analyze the section if it is a wire",
     },
     DiagnosticCode {
         code: "CE2021",

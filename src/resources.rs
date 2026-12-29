@@ -71,7 +71,8 @@ They support `.XEF` (full project XML), `.ZEF` (ZIP archive with `.xef` + DTM fi
 3. Use high-level wrappers (they manage and release all intermediate COM handles automatically):
    - **`ce_project_info`**: One-call summary of the open project (name, file path, version, build state, signature, counts).
    - **`ce_project_export_xef`**: Exports the live `.STU` project to `.ZEF` or `.XEF` (an M580 project only exports to `.ZEF`) and returns its offline executive overview — immediately unlocking all millisecond `ce_xef_*` analysis tools!
-   - **`ce_project_analyze`**: Runs `IProject.Analyze` (always allowed by policy) and reads build state.
+   - **`ce_project_check`**: Takes a `.ZEF`/`.XEF` through Control Expert and back in one call (validate, import, analyze, build, export, compare) in a session of its own. Use it on every file you build or edit: Control Expert drops some mistakes without an error.
+   - **`ce_project_analyze`**: Runs `IProject.Analyze` (always allowed by policy) and returns its errors and warnings (section, line, code) and the build state.
    - **`ce_project_save`**: Saves via `IProject.Save` or `IProject.SaveAs`.
    - **`ce_viewer_open`**: Opens a read-only HMI R/O view of the agent's headless session on user request.
 4. Always call **`ce_reset`** in a cleanup step when finished so Control Expert can release COM references cleanly.

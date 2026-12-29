@@ -54,10 +54,11 @@ pub const ONLINE_ONLY_TOOLS: &[&str] = &[
     "ce_project_info",
     "ce_project_export_xef",
     "ce_project_analyze",
+    "ce_project_check",
     "ce_project_save",
 ];
 
-/// Compact core tool set exposed in `--profile compact` (17 essential tools).
+/// Compact core tool set exposed in `--profile compact` (18 essential tools).
 pub const COMPACT_TOOLS: &[&str] = &[
     "ce_info",
     "ce_xef_overview",
@@ -75,6 +76,7 @@ pub const COMPACT_TOOLS: &[&str] = &[
     "ce_api_search",
     "ce_session_start",
     "ce_project_export_xef",
+    "ce_project_check",
     "ce_reset",
 ];
 
@@ -282,6 +284,13 @@ impl Server {
             .into_iter()
             .filter(|t| has(t))
             .collect();
+
+            if has("ce_project_check") {
+                lines.push(
+                    "- After building or editing a .ZEF/.XEF, run `ce_project_check` on it: it imports, analyzes, builds and exports it in Control Expert and tells what was dropped."
+                        .to_owned(),
+                );
+            }
 
             let api_tools: Vec<&str> = ["ce_api_search", "ce_api_describe", "ce_api_call"]
                 .into_iter()

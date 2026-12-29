@@ -441,7 +441,7 @@ fn tool_profiles_expose_expected_tool_sets() {
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(full_names.len(), 43);
+    assert_eq!(full_names.len(), 44);
 
     let offline = Server::from_config(&Config {
         profile: ToolProfile::Offline,
@@ -485,7 +485,7 @@ fn tool_profiles_expose_expected_tool_sets() {
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(compact_names.len(), 17);
+    assert_eq!(compact_names.len(), 18);
     assert_eq!(compact_names.len(), COMPACT_TOOLS.len());
     for tool in COMPACT_TOOLS {
         assert!(
