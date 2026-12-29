@@ -5,6 +5,7 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **`ce_xef_diff` no longer calls different programs identical (`src/xef/parts.rs`, `diff.rs`)**: it compared a summary that lacked the Ladder wiring, the order and conditions of the sections, the forced execution order, the task settings and the values of structure elements. It now compares the file itself, and what it does not recognise counts as logic. `summary.verdict` is `identical`, `same_logic`, `order_may_change` or `different_logic`; comments, drawing, configuration, screens and functional modules are listed apart. The export of an unchanged project from Control Expert is `same_logic`.
 - **SFC charts are part of the logic (`src/xef/parse.rs`, `xref.rs`, `edit.rs`)**: transitions, step actions, action times, step supervision times and jumps are modelled. Their variables count as used, an undeclared one is reported as `CE2005`, and rename and delete take them into account. Before, renaming a transition variable wrote a broken project and reported success.
 - **Rename and delete reach every reference**: section activation conditions, element aliases, the Device DDT of a module and `execAfter` are renamed too, and a variable that is only an alias or a Device DDT can no longer be deleted by accident.
 - **Sections in a missing task**: adding one is now an error that lists the existing tasks, instead of a section that never runs. New sections continue the `SectionOrder` of the task.

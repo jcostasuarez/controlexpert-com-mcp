@@ -276,6 +276,16 @@ pub fn parse_file(path: &Path) -> Result<ProjectDoc> {
 }
 
 pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
+    parse_document(raw_xml, true)
+}
+
+/// The project without the parts that only a comparison reads. Edits parse the file once per
+/// operation and do not need them.
+pub(super) fn parse_model(raw_xml: &str) -> Result<ProjectDoc> {
+    parse_document(raw_xml, false)
+}
+
+fn parse_document(raw_xml: &str, with_parts: bool) -> Result<ProjectDoc> {
     let text = raw_xml.strip_prefix('\u{feff}').unwrap_or(raw_xml);
     let xml_doc = roxmltree::Document::parse(text)
         .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML parse error: {e}")))?;
@@ -323,6 +333,11 @@ pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
         animation_tables: Vec::new(),
         screens: Vec::new(),
         settings: BTreeMap::new(),
+        parts: if with_parts {
+            super::parts::read_parts(root)
+        } else {
+            Vec::new()
+        },
         cached_xref: std::sync::OnceLock::new(),
     };
 

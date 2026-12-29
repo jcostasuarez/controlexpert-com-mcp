@@ -301,7 +301,7 @@ impl Server {
     }
 
     #[rmcp::tool(
-        description = "Fast offline pre-build static validator for .XEF/.ZEF/.XSY/.XFM files: checks IEC identifiers, case-insensitive duplicates, %MW/%MD/%MF memory word overlaps, broken variable references across ST/FBD/LD/SFC/screens/tables, task schedule integrity, FMIds, and ST syntax.",
+        description = "Fast offline pre-build static validator for .XEF/.ZEF/.XSY/.XFM files: checks IEC identifiers, case-insensitive duplicates, %MW/%MD/%MF memory word overlaps, broken variable references across ST/FBD/LD/SFC/screens/tables, task schedule integrity, FMIds, ST syntax, and pins or wires a block does not have (Control Expert drops them without an error).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn ce_xef_validate(
@@ -396,7 +396,7 @@ impl Server {
     }
 
     #[rmcp::tool(
-        description = "Semantic comparison between two .XEF/.ZEF/.XSY files: metadata, hardware, DDTs, DFBs, variables, tasks, section code diffs, and operator screens. Pass summary_only=true for a compact summary.",
+        description = "Compares two .XEF/.ZEF/.XSY files and says whether the program does the same: summary.verdict is identical, same_logic (only comments, drawing, configuration, screens...), order_may_change (an FBD network that writes a variable moved past another that uses it) or different_logic, with what changed in each part. Ignores dates, block numbers and the order Control Expert writes the file in. Pass summary_only=true for the verdict and counts.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn ce_xef_diff(

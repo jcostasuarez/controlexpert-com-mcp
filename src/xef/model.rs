@@ -479,6 +479,8 @@ pub struct ProjectDoc {
     pub animation_tables: Vec<AnimTable>,
     pub screens: Vec<ScreenDef>,
     pub settings: BTreeMap<String, String>,
+    /// What the comparison looks at, straight from the XML.
+    pub parts: Vec<super::parts::Part>,
     /// Lazily computed project-wide cross-reference report shared across callers.
     pub(crate) cached_xref: OnceLock<Arc<CrossRefReport>>,
 }
@@ -592,6 +594,19 @@ impl ProjectDoc {
                 .map(|s| size_of::<String>() + s.capacity())
                 .sum::<usize>();
 
+        total += self
+            .parts
+            .iter()
+            .map(|p| {
+                size_of::<super::parts::Part>()
+                    + p.name.capacity()
+                    + p.lines
+                        .iter()
+                        .chain(&p.order_lines)
+                        .map(|l| size_of::<String>() + l.capacity())
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
         total += self
             .library_blocks
             .iter()

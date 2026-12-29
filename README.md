@@ -118,7 +118,7 @@ Heavy offline operations (parsing, validation, XSD validation, diffing, doc expo
 | `ce_xef_validate` | Pre-build static validator: IEC identifiers, duplicates, `%MW`/`%MD`/`%MF` word overlaps, broken refs, task schedule, `FMId`s, ST lint. |
 | `ce_xef_xsd_validate` | Validates `.XEF`/`.ZEF`/`.XSY`/`.XFM`/`.XDD`/`.XDB`/`.XST`/`.XBD`/`.XLD`/`.XTB` against Control Expert's official `SrcXmlSchema/*.xsd` schemas via .NET `XmlSchemaSet` (Windows; uses auto-discovered install dir or custom `schema_dir`). |
 | `ce_xef_validate_diff` | Compares validation diagnostics before vs. after between two `.XEF`/`.ZEF` files (`added`, `resolved`, `regression`). |
-| `ce_xef_diff` | Semantic diff between two `.XEF`/`.ZEF`/`.XSY` files (`summary_only` option). |
+| `ce_xef_diff` | Compares two `.XEF`/`.ZEF`/`.XSY` files and tells a change of logic or execution order from one of comments, drawing or configuration (`summary_only` option). |
 | `ce_xef_doc_export` | Generates complete Markdown technical documentation with optional `save_to`. |
 | `ce_xef_batch` | Atomic multi-step in-memory transaction (`variables`, `ddts`, `sections`, `animation_tables`, `dfb_sections`, `screens`) with `dry_run`, `validate_after`, rollback, and roundtrip verification. |
 | `ce_xef_variables_csv` | Exports variables to CSV or bulk-imports CSV into `.XEF`/`.ZEF`/`.XSY` (`replace_existing`, `dry_run`, `save_as`). |

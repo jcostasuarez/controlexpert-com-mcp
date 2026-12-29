@@ -1,7 +1,9 @@
 //! Pure-Rust offline XML/ZEF editor, CSV import/export, and atomic multi-step batch engine.
 
 use super::model::ProjectDoc;
-use super::parse::{load_xml_from_path, parse_file, parse_xml, validate_zef_entry_name};
+use super::parse::{
+    load_xml_from_path, parse_file, parse_model, parse_xml, validate_zef_entry_name,
+};
 use super::references::{Place, Slot, places_in};
 use super::st_lint::{is_valid_iec_identifier, length_note};
 use super::validate::{ValidateOptions, ValidationDiff, diff_validations, validate_project};
@@ -272,7 +274,7 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
     let mut changes = Vec::new();
 
     for op in ops {
-        let proj = parse_xml(&current)?;
+        let proj = parse_model(&current)?;
         match op {
             VariableEditOp::Add {
                 name,
@@ -486,7 +488,7 @@ pub fn apply_ddt_ops(xml: &str, ops: &[DdtEditOp]) -> Result<(String, Vec<String
     let mut changes = Vec::new();
 
     for op in ops {
-        let proj = parse_xml(&current)?;
+        let proj = parse_model(&current)?;
         match op {
             DdtEditOp::Add {
                 name,
@@ -590,7 +592,7 @@ pub fn apply_section_ops(xml: &str, ops: &[SectionEditOp]) -> Result<(String, Ve
     let mut changes = Vec::new();
 
     for op in ops {
-        let proj = parse_xml(&current)?;
+        let proj = parse_model(&current)?;
         match op {
             SectionEditOp::Add {
                 name,
@@ -701,7 +703,7 @@ pub fn apply_anim_table_ops(xml: &str, ops: &[AnimTableEditOp]) -> Result<(Strin
     let mut changes = Vec::new();
 
     for op in ops {
-        let proj = parse_xml(&current)?;
+        let proj = parse_model(&current)?;
         match op {
             AnimTableEditOp::Add {
                 name,
@@ -793,7 +795,7 @@ pub fn apply_dfb_section_ops(xml: &str, ops: &[DfbSectionEditOp]) -> Result<(Str
     let mut changes = Vec::new();
 
     for op in ops {
-        let proj = parse_xml(&current)?;
+        let proj = parse_model(&current)?;
         match op {
             DfbSectionEditOp::Update {
                 dfb,
@@ -866,7 +868,7 @@ pub fn apply_screen_ops(xml: &str, ops: &[ScreenEditOp]) -> Result<(String, Vec<
     let mut changes = Vec::new();
 
     for op in ops {
-        let proj = parse_xml(&current)?;
+        let proj = parse_model(&current)?;
         match op {
             ScreenEditOp::ReplaceText { screen, from, to } => {
                 if from.is_empty() {
