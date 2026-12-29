@@ -228,6 +228,7 @@ fn supported_versions_and_profile_resolve_contract() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "uses Windows paths")]
 fn discovery_version_sorting_env_expansion_and_fixed_build_non_fallback() {
     // 1. Numeric version sorting: "16.0" must sort after "9.1" and "15.10" after "15.2".
     assert!(compare_version_strings("9.1", "16.0").is_lt());

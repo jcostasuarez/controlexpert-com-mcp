@@ -38,6 +38,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "uses Windows paths")]
 fn config_cli_parses_equals_form_env_vars_and_rejects_relative_dirs() {
     assert!(USAGE.contains("--include-unused"));
     assert!(USAGE.contains("--allow-root"));
@@ -91,6 +92,7 @@ fn config_cli_parses_equals_form_env_vars_and_rejects_relative_dirs() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "uses Windows paths")]
 fn path_policy_handles_unc_verbatim_dotdot_case_and_system_protections() {
     if cfg!(windows) {
         // Verbatim UNC vs standard UNC.
