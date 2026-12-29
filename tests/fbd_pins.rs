@@ -5,8 +5,11 @@ use controlexpert_com_mcp::xef::{
     parse::parse_xml,
     validate::{ValidateOptions, ValidationDiagnostic, validate_project},
 };
+use std::sync::LazyLock;
 
-const PROJECT: &str = include_str!("fixtures/fbd_pins.xef");
+/// Git may check the file out with either line ending.
+static PROJECT: LazyLock<String> =
+    LazyLock::new(|| include_str!("fixtures/fbd_pins.xef").replace("\r\n", "\n"));
 
 fn check(xml: &str) -> Vec<ValidationDiagnostic> {
     validate_project(&parse_xml(xml).unwrap(), ValidateOptions::full()).diagnostics
@@ -29,7 +32,7 @@ const PT: &str = r#"formalParameter="PT" effectiveParameter="T1""#;
 
 #[test]
 fn a_file_written_by_control_expert_is_clean() {
-    assert_eq!(check(PROJECT).len(), 0, "{:?}", check(PROJECT));
+    assert_eq!(check(&PROJECT).len(), 0, "{:?}", check(&PROJECT));
 }
 
 #[test]
