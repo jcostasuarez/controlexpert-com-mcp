@@ -65,7 +65,7 @@ pub struct ProjectExportXefParams {
 pub struct ProjectAnalyzeParams {
     /// application.$object returned by ce_session_start.
     pub handle: String,
-    /// Optional project.$object handle to reuse.
+    /// Optional write-access project.$object handle to reuse.
     pub project: Option<String>,
 }
 
@@ -276,9 +276,8 @@ pub async fn project_export_xef(session: &ComSession, p: ProjectExportXefParams)
 pub async fn project_analyze(session: &ComSession, p: ProjectAnalyzeParams) -> Result<Value> {
     let mut scope = ComScope::new(session);
     let res = async {
-        let proj = scope
-            .project(&p.handle, p.project.as_deref(), false)
-            .await?;
+        // Control Expert refuses to analyze a project opened for reading (0xA8A72712).
+        let proj = scope.project(&p.handle, p.project.as_deref(), true).await?;
         let analyze_return = scope.call(&proj, PROJECT_ANALYZE, &[]).await?;
         let mut errors = Vec::new();
         let build_state = capture_field(
@@ -355,7 +354,7 @@ mod tests {
         collections::BTreeMap,
         path::PathBuf,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         },
     };
@@ -483,5 +482,62 @@ mod tests {
             .shutdown()
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn analyze_asks_for_write_access_and_gives_it_back() {
+        const DENIED: &str = "write access is required";
+        let mut srv = Server::new("15.1").unwrap();
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let released_cb = released.clone();
+        // Like Control Expert: only a project taken with the write token can be analyzed.
+        let mock = Runtime::start_mock(move |action| match action {
+            Action::Call {
+                handle,
+                operation,
+                arguments,
+            } => match operation.id.as_str() {
+                "UnityProServer.IApplication.Project:get" => {
+                    let write = arguments.get("lWriteAccessToken") == Some(&json!(1));
+                    let project = if write { "proj:write" } else { "proj:read" };
+                    Ok(json!({"return": {"$object": project}, "outputs": {}}))
+                }
+                PROJECT_ANALYZE if handle != "proj:write" => {
+                    Err(Error::new(ErrorCode::ComError, DENIED))
+                }
+                PROJECT_BUILD_STATE => Ok(json!({"return": 2, "outputs": {}})),
+                _ => Ok(json!({"return": null, "outputs": {}})),
+            },
+            Action::Release { handle } => {
+                released_cb.lock().unwrap().push(handle.clone());
+                Ok(json!({"released": handle}))
+            }
+            _ => Ok(json!({})),
+        });
+        let initial = srv.session.runtime.replace(mock);
+        initial.unwrap().shutdown().await.unwrap();
+        let analyze = |project: Option<&str>| {
+            project_analyze(
+                &srv.session,
+                ProjectAnalyzeParams {
+                    handle: "app:1".into(),
+                    project: project.map(str::to_owned),
+                },
+            )
+        };
+
+        let out = analyze(None).await.unwrap();
+        assert_eq!(out["build_state"], 2);
+        assert_eq!(*released.lock().unwrap(), ["proj:write"]);
+        // A handle passed by the caller is used as it is and stays with the caller.
+        assert!(analyze(Some("proj:write")).await.is_ok());
+        assert_eq!(
+            analyze(Some("proj:read")).await.unwrap_err().message,
+            DENIED
+        );
+        assert_eq!(released.lock().unwrap().len(), 1);
+
+        let runtime = srv.session.runtime.as_ref().unwrap();
+        runtime.shutdown().await.unwrap();
     }
 }

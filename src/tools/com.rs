@@ -54,7 +54,7 @@ impl Server {
     }
 
     #[rmcp::tool(
-        description = "High-level COM helper: runs IProject.Analyze on the open project (always allowed by policy) and returns the updated build state. Automatically releases intermediate handles.",
+        description = "High-level COM helper: runs IProject.Analyze on the open project (always allowed by policy) and returns the updated build state. Takes write access and gives it back; pass `project` if you already hold a write-access IProject handle.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn ce_project_analyze(
