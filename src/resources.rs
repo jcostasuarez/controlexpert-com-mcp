@@ -70,7 +70,7 @@ They support `.XEF` (full project XML), `.ZEF` (ZIP archive with `.xef` + DTM fi
 2. Start a headless session: `ce_session_start({"file_path": "C:\\path\\MyProject.stu"})` (or `{}` for an empty application). Returns `application.$object` and `broker.$object`.
 3. Use high-level wrappers (they manage and release all intermediate COM handles automatically):
    - **`ce_project_info`**: One-call summary of the open project (name, file path, version, build state, signature, counts).
-   - **`ce_project_export_xef`**: Exports the live `.STU` project to `.XEF` and returns its offline executive overview — immediately unlocking all millisecond `ce_xef_*` analysis tools!
+   - **`ce_project_export_xef`**: Exports the live `.STU` project to `.ZEF` or `.XEF` (an M580 project only exports to `.ZEF`) and returns its offline executive overview — immediately unlocking all millisecond `ce_xef_*` analysis tools!
    - **`ce_project_analyze`**: Runs `IProject.Analyze` (always allowed by policy) and reads build state.
    - **`ce_project_save`**: Saves via `IProject.Save` or `IProject.SaveAs`.
    - **`ce_viewer_open`**: Opens a read-only HMI R/O view of the agent's headless session on user request.

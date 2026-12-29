@@ -130,7 +130,7 @@ Heavy offline operations (parsing, validation, XSD validation, diffing, doc expo
 | Tool | What It Does |
 |---|---|
 | `ce_project_info` | One-call summary of the open COM project (name, file path, version, signature, build state, object counts). |
-| `ce_project_export_xef` | Exports the open `.STU` project to `.XEF` and returns its offline executive overview immediately. |
+| `ce_project_export_xef` | Exports the open `.STU` project to `.ZEF` or `.XEF` (M580: `.ZEF` only) and returns its offline executive overview immediately. |
 | `ce_project_analyze` | Runs `IProject.Analyze` (always allowed by policy) and reads build state. |
 | `ce_project_save` | Saves the open project (`Save` or `SaveAs`) with `--protect` directory guard. |
 

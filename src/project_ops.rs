@@ -49,7 +49,7 @@ pub struct ProjectExportXefParams {
     pub handle: String,
     /// Optional project.$object handle to reuse.
     pub project: Option<String>,
-    /// Absolute path of the .XEF file to write.
+    /// Absolute path of the .ZEF or .XEF file to write. An M580 project only exports to .ZEF.
     #[serde(alias = "path")]
     pub file_path: String,
     /// Include the parsed offline executive overview in the response (default: true).
@@ -235,7 +235,7 @@ pub async fn project_info(session: &ComSession, p: ProjectInfoParams) -> Result<
 pub async fn project_export_xef(session: &ComSession, p: ProjectExportXefParams) -> Result<Value> {
     let path = session
         .path_policy
-        .resolve_write(&p.file_path, &["xef"], p.overwrite)?;
+        .resolve_write(&p.file_path, &["zef", "xef"], p.overwrite)?;
 
     let mut scope = ComScope::new(session);
     let exported = async {
@@ -482,6 +482,50 @@ mod tests {
             .shutdown()
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_accepts_zef_which_is_the_only_format_of_an_m580() {
+        let mut srv = Server::new("15.1").unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let asked_cb = asked.clone();
+        let mock = Runtime::start_mock(move |action| match action {
+            Action::Call {
+                operation,
+                arguments,
+                ..
+            } => {
+                if operation.id == PROJECT_EXPORT {
+                    let file = arguments["FileNameToExport"].as_str().unwrap();
+                    asked_cb.lock().unwrap().push(file.to_owned());
+                }
+                Ok(json!({"return": {"$object": "proj:1"}, "outputs": {}}))
+            }
+            _ => Ok(json!({})),
+        });
+        let initial = srv.session.runtime.replace(mock);
+        initial.unwrap().shutdown().await.unwrap();
+        let export = |name: &str| {
+            let file = std::env::temp_dir().join(name);
+            project_export_xef(
+                &srv.session,
+                ProjectExportXefParams {
+                    handle: "app:1".into(),
+                    project: None,
+                    file_path: file.to_string_lossy().into_owned(),
+                    include_overview: false,
+                    overwrite: false,
+                },
+            )
+        };
+        assert_eq!(
+            export("ce-demo-missing.zef").await.unwrap()["exported"],
+            true
+        );
+        assert!(export("ce-demo-missing.stu").await.is_err());
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        let runtime = srv.session.runtime.as_ref().unwrap();
+        runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test]
