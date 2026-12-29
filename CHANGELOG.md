@@ -18,6 +18,9 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 - Building while the application is connected to a PLC changes that PLC: it now also needs `CE_MCP_ALLOW_PLC_WRITE=1`.
 - Without `CE_MCP_ALLOW_PLC_CONNECTION=1` the simulator must be on this computer (loopback address, `TCPIP` driver). Writes always check it.
 
+### Changed
+- **RMCP SDK**: upgraded to `rmcp 3.17.1` (eight fewer dependencies). A handler that panics is now answered with an error, and buffers of large stdio messages are released.
+
 ### Added
 - `ce_xef_validate` accepts `severity`, `offset` and `limit`, and lists errors first.
 

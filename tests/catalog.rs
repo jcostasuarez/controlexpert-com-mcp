@@ -323,3 +323,12 @@ fn search_paginates_without_losing_contract_identity() {
         16
     );
 }
+
+#[test]
+fn reported_sdk_version_is_the_one_in_the_manifest() {
+    let manifest = include_str!("../Cargo.toml");
+    let version = controlexpert_com_mcp::server::RMCP_SDK_VERSION
+        .strip_prefix("RMCP ")
+        .unwrap();
+    assert!(manifest.contains(&format!("rmcp = {{ version = \"={version}\"")));
+}

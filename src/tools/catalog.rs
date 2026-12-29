@@ -7,7 +7,7 @@ use crate::{
     server::{DISCLAIMER, RMCP_SDK_VERSION, SERVER_NAME, Server},
     server_params::{CatalogList, Id, Search},
     suggest::format_suggestions,
-    tools::parse_limit,
+    tools::{EXCHANGE_WRITE_EXTS, parse_limit},
     versions::Profile,
 };
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult};
@@ -86,7 +86,7 @@ impl Server {
             "max_response_bytes": self.max_response_bytes,
             "disclaimer": DISCLAIMER,
             "offline_engine": {
-                "formats": [".XEF", ".ZEF", ".XSY", ".XVM", ".XFM", ".XDD", ".XDB", ".XST", ".XBD", ".XLD", ".XIL", ".XSC", ".XTB"],
+                "formats": EXCHANGE_WRITE_EXTS.iter().map(|e| format!(".{}", e.to_uppercase())).collect::<Vec<_>>(),
                 "requires_control_expert": false,
                 "cache": { "entries": cached_files, "hits": cache_hits, "misses": cache_misses }
             },

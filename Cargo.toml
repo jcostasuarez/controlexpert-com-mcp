@@ -18,7 +18,7 @@ strip = "symbols"
 [dependencies]
 base64 = "0.23"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
-rmcp = { version = "=3.12.0", default-features = false, features = ["server", "macros", "transport-io"] }
+rmcp = { version = "=3.17.1", default-features = false, features = ["server", "macros", "transport-io"] }
 roxmltree = "0.21.1"
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }

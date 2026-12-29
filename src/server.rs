@@ -38,7 +38,7 @@ use tokio::sync::Semaphore;
 
 pub const SERVER_NAME: &str = "controlexpert-com-mcp";
 /// Single source of truth for the pinned RMCP SDK version reported in `ce_info`.
-pub const RMCP_SDK_VERSION: &str = "RMCP 3.12.0";
+pub const RMCP_SDK_VERSION: &str = "RMCP 3.17.1";
 pub(crate) const DISCLAIMER: &str = "Unofficial project; not affiliated with, endorsed by or supported by Schneider Electric. EcoStruxure and Control Expert are trademarks of their respective owners.";
 
 /// Tools that require a live Windows Control Expert COM/UDE session (hidden in `--profile offline`).
