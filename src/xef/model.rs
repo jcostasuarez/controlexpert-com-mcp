@@ -184,6 +184,21 @@ pub struct FbdPin {
     pub inverted: bool,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Pins of a library block (EF or EFB) used by the project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryBlock {
+    pub name: String,
+    pub inputs: Vec<String>,
+    pub inouts: Vec<String>,
+    pub outputs: Vec<String>,
+    /// Its last input can be repeated (`IN1`, `IN2`, `IN3`...).
+    pub extensible: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FbdBlock {
     pub type_name: String,
@@ -193,6 +208,9 @@ pub struct FbdBlock {
     pub pos_x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pos_y: Option<i32>,
+    /// Inputs added to an extensible block (`AND` with 3 inputs has 1).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub extra_pins: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<FbdPin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -454,6 +472,7 @@ pub struct ProjectDoc {
     pub variables: Vec<Variable>,
     pub ddts: Vec<DdtDef>,
     pub dfbs: Vec<DfbDef>,
+    pub library_blocks: Vec<LibraryBlock>,
     pub tasks: Vec<TaskDef>,
     pub sections: Vec<SectionDef>,
     pub functional_modules: Vec<FmNode>,
@@ -573,6 +592,20 @@ impl ProjectDoc {
                 .map(|s| size_of::<String>() + s.capacity())
                 .sum::<usize>();
 
+        total += self
+            .library_blocks
+            .iter()
+            .map(|b| {
+                size_of::<LibraryBlock>()
+                    + b.name.capacity()
+                    + b.inputs
+                        .iter()
+                        .chain(&b.inouts)
+                        .chain(&b.outputs)
+                        .map(|p| size_of::<String>() + p.capacity())
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
         total += self
             .hardware
             .device_ddts

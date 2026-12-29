@@ -36,6 +36,7 @@ impl StScope {
             .iter()
             .map(|v| &v.name)
             .chain(doc.dfbs.iter().map(|d| &d.name))
+            .chain(doc.library_blocks.iter().map(|b| &b.name))
             .chain(doc.sections.iter().map(|s| &s.name))
             .map(|n| n.to_ascii_uppercase())
             .collect();
@@ -53,7 +54,9 @@ impl StScope {
         let mut names: HashSet<String> = doc
             .dfbs
             .iter()
-            .map(|d| d.name.to_ascii_uppercase())
+            .map(|d| &d.name)
+            .chain(doc.library_blocks.iter().map(|b| &b.name))
+            .map(|n| n.to_ascii_uppercase())
             .collect();
         let mut constants = HashSet::new();
         let own = dfb

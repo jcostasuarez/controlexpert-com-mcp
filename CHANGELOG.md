@@ -11,6 +11,7 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 - **Names over 32 characters** are rejected in edits and reported as `CE1001`/`CE1002`.
 - **Shortened answers keep their counters (`src/tools/mod.rs`)**: when an answer exceeds the size limit only lists are cut, at any depth, and `truncated_lists` says how many items each kept and had.
 - **Operator screens written by Control Expert are placed (`parse.rs`, `render.rs`)**: `(top,left,bottom,right)` descriptions are read, and the result tells how many objects could not be drawn. Colours and animations are still not reproduced.
+- **`ce_project_export_xef` writes `.ZEF` too**: an M580 project cannot be exported to `.XEF`, so the tool never worked with one.
 - **`ce_project_analyze` works on its own**: it took the project for reading, which Control Expert refuses to analyze, so it always failed unless a write-access handle was passed.
 - **`ce_xef_st_lint` and `ce_xef_validate` give the same verdict (`src/xef/st_scope.rs`)**: the first reported SFC steps as undeclared variables and skipped the code of SFC actions and transitions.
 - **Every error code is documented (`src/error.rs`)**: 21 codes were in use without appearing in `ce://guide/codes` or giving a hint. An error can now only be built from the documented list.
@@ -29,6 +30,8 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 - **RMCP SDK**: upgraded to `rmcp 3.17.1` (eight fewer dependencies). A handler that panics is now answered with an error, and buffers of large stdio messages are released.
 
 ### Added
+- **Pins of FBD and LD blocks (`src/xef/pins.rs`)**: `CE2020` reports a pin or wire the block does not have, on any side, in sections, SFC parts and DFBs. Control Expert drops such a pin, or the whole section when a wire ends on it, and still analyzes with 0 errors. `CE2021` says which block types could not be checked because the file does not define them.
+- Library blocks defined in the file are known types and functions, so they no longer raise `CE1020` and `CE2005` warnings.
 - `ce_xef_validate` accepts `severity`, `offset` and `limit`, and lists errors first.
 
 ## [1.1.0] - 2026-12-01

@@ -2,6 +2,7 @@
 //! with topological address overlap detection, ST lint integration, validation diff, and SARIF 2.1.0 output.
 
 use super::model::{DdtDef, ProjectDoc};
+use super::pins::check_pins;
 use super::st_lint::{is_builtin_type, is_valid_iec_identifier, length_note};
 use super::st_scope::st_units;
 use super::xref::build_cross_references;
@@ -150,6 +151,18 @@ pub const DIAGNOSTIC_CODES: &[DiagnosticCode] = &[
         meaning: "Section that no task runs",
     },
     DiagnosticCode {
+        code: "CE2020",
+        area: "Blocks",
+        severities: &["error"],
+        meaning: "Pin or wire that the block does not have: Control Expert drops the pin, or the whole section if it is a wire, without an error",
+    },
+    DiagnosticCode {
+        code: "CE2021",
+        area: "Blocks",
+        severities: &["warning"],
+        meaning: "Pins not checked: the file does not define this block type",
+    },
+    DiagnosticCode {
         code: "CE3001",
         area: "Animation tables",
         severities: &["error"],
@@ -252,6 +265,11 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
         }
         declared_types.insert(up);
     }
+    declared_types.extend(
+        doc.library_blocks
+            .iter()
+            .map(|b| b.name.to_ascii_uppercase()),
+    );
 
     // Validate DDT field types and array element types
     for ddt in &doc.ddts {
@@ -548,6 +566,33 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 });
             }
         }
+    }
+
+    let pins = check_pins(doc);
+    for p in pins.problems {
+        diags.push(ValidationDiagnostic {
+            code: "CE2020".into(),
+            severity: "error".into(),
+            category: "blocks".into(),
+            location: p.container,
+            message: p.message,
+            hint: Some(p.hint),
+        });
+    }
+    for (name, uses) in pins.unchecked {
+        diags.push(ValidationDiagnostic {
+            code: "CE2021".into(),
+            severity: "warning".into(),
+            category: "blocks".into(),
+            location: format!("Block:{name}"),
+            message: format!(
+                "The pins of `{name}` were not checked ({uses} use(s)): the file does not define it"
+            ),
+            hint: Some(
+                "Import the file in Control Expert, export it again and compare: a wrong pin disappears."
+                    .into(),
+            ),
+        });
     }
 
     // Cross-reference broken links (animation tables, operator screens, FBD/LD/IL/tasks)

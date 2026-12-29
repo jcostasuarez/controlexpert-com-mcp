@@ -31,7 +31,7 @@ impl Server {
     }
 
     #[rmcp::tool(
-        description = "High-level COM helper: exports the open Control Expert project (.STU) to a .XEF file via IProject.Export (enforcing PathPolicy and overwrite=false by default) and returns its offline executive overview — bridging live COM sessions into instant offline ce_xef_* analysis.",
+        description = "High-level COM helper: exports the open Control Expert project (.STU) to a .ZEF or .XEF file (an M580 project only exports to .ZEF) via IProject.Export (enforcing PathPolicy and overwrite=false by default) and returns its offline executive overview — bridging live COM sessions into instant offline ce_xef_* analysis.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

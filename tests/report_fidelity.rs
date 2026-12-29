@@ -29,6 +29,11 @@ const BROKEN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </program>
   <program><identProgram name="Loose" type="section" task="MAST"/><STSource>A := TRUE; (* open</STSource></program>
   <program><identProgram name="Text" type="section" task="MAST"/><STSource>S := 'open</STSource></program>
+  <EFBSource nameOfEFBType="TON"><ExternalToolsOnly><inputParameters><variables name="IN" typeName="BOOL"/></inputParameters></ExternalToolsOnly></EFBSource>
+  <program><identProgram name="Fbd" type="section" task="MAST"/><FBDSource><networkFBD>
+    <FFBBlock instanceName="A" typeName="TON"><descriptionFFB><inputVariable formalParameter="INN"/></descriptionFFB></FFBBlock>
+    <FFBBlock instanceName=".1" typeName="NOT_DEFINED"/>
+  </networkFBD></FBDSource></program>
   <dataBlock>
     <variables name="A" typeName="BOOL"/><variables name="a" typeName="BOOL"/>
     <variables name="1X" typeName="BOOL"/><variables name="S" typeName="STRING"/>

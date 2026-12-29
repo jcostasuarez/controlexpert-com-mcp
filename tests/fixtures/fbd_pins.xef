@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ZEFExchangeFile>
+	<fileHeader company="Schneider Automation" product="Control Expert V15.1 - 220222A" dateTime="date_and_time#2026-12-29-15:4:23" content="Archivo de origen del proyecto" DTDVersion="41"></fileHeader>
+	<contentHeader name="Proyecto" version="0.0.000"></contentHeader>
+	<logicConf>
+		<resource resName="M580" resIdent="BME P58 2040 03.20">
+			<taskDesc task="MAST" taskType="cyclic" valueType="0" maxExecTime="250">
+				<sectionDesc name="Pines" SectionOrder="1"></sectionDesc>
+			</taskDesc>
+			<FMDesc name="Proyecto funcional" FMId="ROOT"></FMDesc>
+		</resource>
+	</logicConf>
+	<EFSource nameOfEFType="MUX" version="1.00" dateTime="dt#2022-02-15-20:24:03">
+		<attribute name="IsTypeHidden" value="FALSE"></attribute>
+		<attribute name="TypeCodeCheckSumString" value="0000"></attribute>
+		<attribute name="TypeSignatureCheckSumString" value="2E68"></attribute>
+		<ExternalToolsOnly>
+			<inputParameters>
+				<variables name="K" typeName="ANY_INT">
+					<attribute name="PositionPin" value="1"></attribute>
+				</variables>
+				<variables name="IN0" typeName="ANY">
+					<attribute name="PositionPin" value="3"></attribute>
+				</variables>
+				<variables name="nin" typeName="DWORD">
+					<attribute name="PositionPin" value="0"></attribute>
+					<attribute name="IsVariableHidden" value="-1"></attribute>
+				</variables>
+			</inputParameters>
+			<outputParameters>
+				<variables name="OUT" typeName="ANY">
+					<attribute name="PositionPin" value="1"></attribute>
+				</variables>
+			</outputParameters>
+		</ExternalToolsOnly>
+	</EFSource>
+	<EFSource nameOfEFType="AND" version="1.00" dateTime="dt#2022-02-15-20:14:03">
+		<attribute name="IsTypeHidden" value="FALSE"></attribute>
+		<attribute name="TypeCodeCheckSumString" value="0000"></attribute>
+		<attribute name="TypeSignatureCheckSumString" value="198D"></attribute>
+		<ExternalToolsOnly>
+			<inputParameters>
+				<variables name="IN1" typeName="ANY_BIT">
+					<attribute name="PositionPin" value="1"></attribute>
+				</variables>
+				<variables name="nin" typeName="DWORD">
+					<attribute name="PositionPin" value="0"></attribute>
+					<attribute name="IsVariableHidden" value="-1"></attribute>
+				</variables>
+			</inputParameters>
+			<outputParameters>
+				<variables name="OUT" typeName="ANY_BIT">
+					<attribute name="PositionPin" value="1"></attribute>
+				</variables>
+			</outputParameters>
+		</ExternalToolsOnly>
+	</EFSource>
+	<EFBSource nameOfEFBType="TON" version="1.00" dateTime="dt#2022-02-15-19:57:47">
+		<attribute name="IsTypeHidden" value="FALSE"></attribute>
+		<attribute name="IsTypeDiagnostic" value="FALSE"></attribute>
+		<attribute name="TypeCodeCheckSumString" value="1C57"></attribute>
+		<attribute name="TypeSignatureCheckSumString" value="16D2"></attribute>
+		<ExternalToolsOnly>
+			<inputParameters>
+				<variables name="IN" typeName="BOOL">
+					<attribute name="PositionPin" value="1"></attribute>
+					<attribute name="IsPinDiagnosticable" value="0"></attribute>
+				</variables>
+				<variables name="PT" typeName="TIME">
+					<attribute name="PositionPin" value="2"></attribute>
+				</variables>
+			</inputParameters>
+			<outputParameters>
+				<variables name="Q" typeName="BOOL">
+					<attribute name="PositionPin" value="1"></attribute>
+				</variables>
+				<variables name="ET" typeName="TIME">
+					<attribute name="PositionPin" value="2"></attribute>
+				</variables>
+			</outputParameters>
+		</ExternalToolsOnly>
+	</EFBSource>
+	<program>
+		<identProgram name="Pines" type="section" task="MAST" SectionOrder="1"></identProgram>
+		<FBDSource nbRows="24" nbColumns="36">
+			<networkFBD>
+				<FFBBlock instanceName=".1" typeName="AND" additionnalPinNumber="1" enEnO="false" width="7" height="7">
+					<objPosition posX="20" posY="5"></objPosition>
+					<descriptionFFB execAfter="">
+						<inputVariable invertedPin="false" formalParameter="EN"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="IN1" effectiveParameter="A"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="IN2" effectiveParameter="B"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="IN3" effectiveParameter="A"></inputVariable>
+						<outputVariable invertedPin="false" formalParameter="ENO"></outputVariable>
+						<outputVariable invertedPin="false" formalParameter="OUT"></outputVariable>
+					</descriptionFFB>
+				</FFBBlock>
+				<FFBBlock instanceName="FBI_1" typeName="TON" additionnalPinNumber="0" enEnO="false" width="7" height="6">
+					<objPosition posX="40" posY="5"></objPosition>
+					<descriptionFFB execAfter="">
+						<inputVariable invertedPin="false" formalParameter="EN"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="IN"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="PT" effectiveParameter="T1"></inputVariable>
+						<outputVariable invertedPin="false" formalParameter="ENO"></outputVariable>
+						<outputVariable invertedPin="false" formalParameter="Q" effectiveParameter="C"></outputVariable>
+						<outputVariable invertedPin="false" formalParameter="ET"></outputVariable>
+					</descriptionFFB>
+				</FFBBlock>
+				<FFBBlock instanceName=".2" typeName="MUX" additionnalPinNumber="1" enEnO="false" width="7" height="9">
+					<objPosition posX="20" posY="15"></objPosition>
+					<descriptionFFB execAfter="">
+						<inputVariable invertedPin="false" formalParameter="EN"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="K" effectiveParameter="I1"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="IN0" effectiveParameter="I1"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="IN1" effectiveParameter="I2"></inputVariable>
+						<inputVariable invertedPin="false" formalParameter="IN2" effectiveParameter="I2"></inputVariable>
+						<outputVariable invertedPin="false" formalParameter="ENO"></outputVariable>
+						<outputVariable invertedPin="false" formalParameter="OUT" effectiveParameter="I3"></outputVariable>
+					</descriptionFFB>
+				</FFBBlock>
+				<linkFB>
+					<linkSource parentObjectName=".1" pinName="OUT">
+						<objPosition posX="26" posY="9"></objPosition>
+					</linkSource>
+					<linkDestination parentObjectName="FBI_1" pinName="IN">
+						<objPosition posX="40" posY="9"></objPosition>
+					</linkDestination>
+				</linkFB>
+			</networkFBD>
+		</FBDSource>
+	</program>
+	<dataBlock>
+		<variables name="A" typeName="BOOL"></variables>
+		<variables name="B" typeName="BOOL"></variables>
+		<variables name="C" typeName="BOOL"></variables>
+		<variables name="T1" typeName="TIME"></variables>
+		<variables name="I1" typeName="INT"></variables>
+		<variables name="I2" typeName="INT"></variables>
+		<variables name="I3" typeName="INT"></variables>
+		<variables name="FBI_1" typeName="TON"></variables>
+	</dataBlock>
+</ZEFExchangeFile>
