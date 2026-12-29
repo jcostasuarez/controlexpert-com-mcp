@@ -321,11 +321,12 @@ impl Server {
                         include_unused: p.include_unused,
                     },
                 );
-                Ok(json!({
-                    "path": path.to_string_lossy(),
-                    "cache_hit": cached,
-                    "report": report
-                }))
+                let limit = parse_limit(p.limit, 200, 1000)?;
+                let mut out =
+                    query::validation_page(report, p.severity.as_deref(), p.offset, limit)?;
+                out["path"] = json!(path.to_string_lossy());
+                out["cache_hit"] = json!(cached);
+                Ok(out)
             })
             .await,
         )

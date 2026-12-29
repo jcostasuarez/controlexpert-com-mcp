@@ -5,7 +5,7 @@ use super::parse::{
     load_xml_from_path, normalize_xml_prolog_to_utf8, parse_file, parse_xml,
     validate_zef_entry_name,
 };
-use super::st_lint::is_valid_iec_identifier;
+use super::st_lint::{is_valid_iec_identifier, length_note};
 use super::validate::{ValidateOptions, ValidationDiff, diff_validations, validate_project};
 use super::xref::build_cross_references;
 use crate::config::check_write_allowed;
@@ -316,7 +316,8 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
             } => {
                 if !is_valid_iec_identifier(name) {
                     return Err(Error::invalid(format!(
-                        "`{name}` is not a valid IEC 61131-3 identifier"
+                        "`{name}` is not a valid IEC 61131-3 identifier{}",
+                        length_note(name)
                     )));
                 }
                 if proj
@@ -398,6 +399,15 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                             ),
                         ));
                     }
+                    if let Some(owner) = structural_owner(&current, &existing.name)? {
+                        return Err(Error::new(
+                            "variable_in_use",
+                            format!(
+                                "Refusing to delete `{}`: {owner}. Pass force=true to override.",
+                                existing.name
+                            ),
+                        ));
+                    }
                 }
                 current = remove_variable_node(&current, &existing.name)?;
                 changes.push(format!("Deleted variable `{}`", existing.name));
@@ -409,7 +419,8 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
             } => {
                 if !is_valid_iec_identifier(new_name) {
                     return Err(Error::invalid(format!(
-                        "`{new_name}` is not a valid IEC 61131-3 identifier"
+                        "`{new_name}` is not a valid IEC 61131-3 identifier{}",
+                        length_note(new_name)
                     )));
                 }
                 let existing = proj
@@ -459,7 +470,8 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
             } => {
                 if !is_valid_iec_identifier(new_name) {
                     return Err(Error::invalid(format!(
-                        "`{new_name}` is not a valid IEC 61131-3 identifier"
+                        "`{new_name}` is not a valid IEC 61131-3 identifier{}",
+                        length_note(new_name)
                     )));
                 }
                 if proj
@@ -513,7 +525,8 @@ pub fn apply_ddt_ops(xml: &str, ops: &[DdtEditOp]) -> Result<(String, Vec<String
             } => {
                 if !is_valid_iec_identifier(name) {
                     return Err(Error::invalid(format!(
-                        "`{name}` is not a valid IEC 61131-3 identifier"
+                        "`{name}` is not a valid IEC 61131-3 identifier{}",
+                        length_note(name)
                     )));
                 }
                 if proj.ddts.iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
@@ -617,7 +630,8 @@ pub fn apply_section_ops(xml: &str, ops: &[SectionEditOp]) -> Result<(String, Ve
             } => {
                 if !is_valid_iec_identifier(name) {
                     return Err(Error::invalid(format!(
-                        "`{name}` is not a valid IEC 61131-3 section name"
+                        "`{name}` is not a valid IEC 61131-3 section name{}",
+                        length_note(name)
                     )));
                 }
                 if proj
@@ -1914,11 +1928,14 @@ fn remove_root_child_by_attr(xml: &str, tag: &str, attr: &str, expected: &str) -
 fn ensure_task_section_desc(xml: &str, task: &str, section: &str) -> Result<String> {
     let doc = parse_doc(xml)?;
     let root = doc.root_element();
-    for node in root.descendants().filter(|n| n.is_element()) {
-        if node.tag_name().name() == "taskDesc"
-            && node
-                .attribute("task")
-                .is_some_and(|t| t.eq_ignore_ascii_case(task))
+    let tasks: Vec<roxmltree::Node> = root
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "taskDesc")
+        .collect();
+    for &node in &tasks {
+        if node
+            .attribute("task")
+            .is_some_and(|t| t.eq_ignore_ascii_case(task))
         {
             let already = node.children().any(|c| {
                 c.is_element()
@@ -1929,13 +1946,31 @@ fn ensure_task_section_desc(xml: &str, task: &str, section: &str) -> Result<Stri
             if already {
                 return Ok(xml.to_owned());
             }
-            let desc = format!("<sectionDesc name=\"{}\"/>", xml_escape_attr(section));
+            let order = node
+                .children()
+                .filter_map(|c| c.attribute("SectionOrder")?.trim().parse::<u32>().ok())
+                .max()
+                .map(|last| format!(" SectionOrder=\"{}\"", last.saturating_add(1)))
+                .unwrap_or_default();
+            let desc = format!(
+                "<sectionDesc name=\"{}\"{order}/>",
+                xml_escape_attr(section)
+            );
             let indent = line_indent(xml, node.range().start);
             let (range, text) = append_child_edit(xml, node, &desc, indent);
             return Ok(splice(xml, range, &text));
         }
     }
-    Ok(xml.to_owned())
+    // Without its entry in the task, Control Expert never runs the section and
+    // says nothing. A partial file with no task at all has nowhere to put it.
+    if tasks.is_empty() {
+        return Ok(xml.to_owned());
+    }
+    let names: Vec<&str> = tasks.iter().filter_map(|t| t.attribute("task")).collect();
+    Err(Error::invalid(format!(
+        "Task `{task}` does not exist in this project; its tasks are {}",
+        names.join(", ")
+    )))
 }
 
 fn replace_section_source(
@@ -2028,14 +2063,49 @@ fn remove_task_section_desc(xml: &str, section_name: &str) -> Result<String> {
     Ok(apply_edits(xml, edits))
 }
 
+/// `<attribute name="Alias" value="..."/>` of a structure or array element: the
+/// value is the name of the variable mapped onto that element.
+fn is_alias(node: roxmltree::Node) -> bool {
+    node.tag_name().name() == "attribute"
+        && node
+            .attribute("name")
+            .is_some_and(|n| n.eq_ignore_ascii_case("Alias"))
+        && node
+            .parent()
+            .is_some_and(|p| p.tag_name().name() == "instanceElementDesc")
+}
+
+/// What else holds the variable besides the logic: an element that has it as
+/// alias, or the hardware module whose Device DDT it is.
+fn structural_owner(xml: &str, name: &str) -> Result<Option<String>> {
+    let doc = parse_doc(xml)?;
+    let is = |v: Option<&str>| v.is_some_and(|v| v.eq_ignore_ascii_case(name));
+    Ok(doc.root_element().descendants().find_map(|n| {
+        if is_alias(n) && is(n.attribute("value")) {
+            let owner = n
+                .ancestors()
+                .find(|a| a.tag_name().name() == "variables")
+                .and_then(|a| a.attribute("name"))
+                .unwrap_or("another variable");
+            Some(format!("it is the alias of an element of `{owner}`"))
+        } else if n.tag_name().name() == "deviceDDT" && is(n.attribute("implInstName")) {
+            Some("it is the Device DDT of a hardware module".to_owned())
+        } else {
+            None
+        }
+    }))
+}
+
 /// Attributes holding global-variable references, per element tag.
 fn reference_attrs_for(tag: &str) -> &'static [&'static str] {
     match tag {
         "inputVariable" | "outputVariable" => &["effectiveParameter"],
-        "contact" => &["contactVariableName"],
-        "coil" => &["coilVariableName"],
+        "contact" => &["contactVariableName", "transVarName"],
+        "coil" => &["coilVariableName", "transVarName"],
         "elementDescription" | "varAnim" | "varPilot" => &["name"],
-        "FFBBlock" => &["instanceName"],
+        "FFBBlock" => &["instanceName", "execAfter"],
+        "sectionDesc" | "SRDesc" | "PouProgramDesc" => &["activationCondition"],
+        "deviceDDT" => &["implInstName"],
         "linkSource" | "linkDestination" => &["parentObjectName"],
         _ => &[],
     }
@@ -2057,7 +2127,8 @@ fn rewrite_variable_references(xml: &str, old_name: &str, new_name: &str) -> Res
         }
         let tag = node.tag_name().name();
         match tag {
-            "STSource" | "ILSource" | "expression" | "statement" => {
+            "STSource" | "ILSource" | "expression" | "statement" | "variableName" | "tVariable"
+            | "varName" => {
                 // Rewrite only the element content (raw text, CDATA sections and everything after
                 // XML comments) so the open/close tags and attributes stay byte-identical.
                 if let Some(content) = element_content_range(xml, node) {
@@ -2071,7 +2142,12 @@ fn rewrite_variable_references(xml: &str, old_name: &str, new_name: &str) -> Res
                 }
             }
             _ => {
-                for attr_name in reference_attrs_for(tag) {
+                let attrs = if is_alias(node) {
+                    &["value"][..]
+                } else {
+                    reference_attrs_for(tag)
+                };
+                for attr_name in attrs {
                     let Some(attr) = node.attribute_node(*attr_name) else {
                         continue;
                     };

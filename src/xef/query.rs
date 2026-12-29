@@ -6,7 +6,7 @@ use crate::{
     server_params::{XefCrossRefParams, XefSectionsParams, XefVariablesParams},
     suggest::{format_suggestions, suggest_similar},
     tools::PageMeta,
-    xef::{ProjectDoc, st_lint::lint_st},
+    xef::{ProjectDoc, st_lint::lint_st, validate::ValidationReport},
 };
 use serde_json::{Value, json};
 use std::{
@@ -263,6 +263,38 @@ pub fn query_sections(doc: &ProjectDoc, p: &XefSectionsParams, limit: usize) -> 
     page.insert_into(&mut out);
     out.insert("sections".into(), json!(items));
     Value::Object(out)
+}
+
+/// One page of a validation report: errors first, counters of the whole file.
+pub fn validation_page(
+    mut report: ValidationReport,
+    severity: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let rank = |s: &str| ["error", "warning", "info"].iter().position(|x| *x == s);
+    if let Some(wanted) = severity {
+        if rank(wanted).is_none() {
+            return Err(Error::invalid(format!(
+                "severity must be `error`, `warning` or `info`, got `{wanted}`"
+            )));
+        }
+        report.diagnostics.retain(|d| d.severity == wanted);
+    }
+    report.diagnostics.sort_by_key(|d| rank(&d.severity));
+    let total = report.diagnostics.len();
+    report.diagnostics = report
+        .diagnostics
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+    let page = PageMeta::new(total, offset, limit, report.diagnostics.len());
+    let mut body = json!(report);
+    if let Value::Object(map) = &mut body {
+        page.insert_into(map);
+    }
+    Ok(json!({ "report": body }))
 }
 
 pub fn read_section(doc: &ProjectDoc, name: &str) -> Result<Value> {

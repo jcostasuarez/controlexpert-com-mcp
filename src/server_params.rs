@@ -293,6 +293,16 @@ pub struct XefValidateParams {
     /// Include warnings for unused variables (default: false).
     #[serde(default)]
     pub include_unused: bool,
+    /// Only list diagnostics of this severity: `error`, `warning` or `info`. The counters always cover the whole file.
+    #[serde(default)]
+    pub severity: Option<String>,
+    /// Diagnostics to skip (default: 0). Errors come first.
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum diagnostics to list (default: 200, max: 1000).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 1000))]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

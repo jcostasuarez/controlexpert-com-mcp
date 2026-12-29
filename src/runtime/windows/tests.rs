@@ -186,6 +186,10 @@ struct PolicyApp {
     target: Arc<AtomicI32>,
     visible: Arc<AtomicI32>,
     calls: Calls,
+    connected: i32,
+    simulator_address: &'static str,
+    /// Control Expert may answer `Project` with another proxy each time.
+    fresh_projects: bool,
 }
 impl IDispatch_Impl for PolicyApp_Impl {
     fn GetTypeInfoCount(&self) -> ::windows::core::Result<u32> {
@@ -216,11 +220,22 @@ impl IDispatch_Impl for PolicyApp_Impl {
         _: *mut u32,
     ) -> ::windows::core::Result<()> {
         let value = match id {
-            // TargetConnectionClose, TargetConnectionOpen and TargetSendCommand.
-            8 | 14 | 19 => {
+            15 => VARIANT::from(self.simulator_address),
+            22 => VARIANT::from(self.connected),
+            // TargetConnectionClose, TargetConnectionOpen, TargetSendCommand and
+            // the setters of the simulator address and driver.
+            8 | 14 | 19 | 41 | 42 => {
                 self.calls.lock().unwrap().push((id, flags.0, Vec::new()));
                 VARIANT::default()
             }
+            1 if self.fresh_projects => dispatch_variant(
+                Fixture {
+                    mode: 0,
+                    calls: self.calls.clone(),
+                    on_drop: None,
+                }
+                .into(),
+            ),
             1 => dispatch_variant(self.project.clone()),
             2 => VARIANT::from("V15.1"),
             4 => {
@@ -255,6 +270,15 @@ impl IDispatch_Impl for PolicyApp_Impl {
     }
 }
 fn add_policy_app(state: &mut State, target: i32) -> (String, String, Calls, Arc<AtomicI32>) {
+    add_policy_app_with(state, target, 0, "127.0.0.1", false)
+}
+fn add_policy_app_with(
+    state: &mut State,
+    target: i32,
+    connected: i32,
+    simulator_address: &'static str,
+    fresh_projects: bool,
+) -> (String, String, Calls, Arc<AtomicI32>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let project: IDispatch = Fixture {
         mode: 0,
@@ -277,6 +301,9 @@ fn add_policy_app(state: &mut State, target: i32) -> (String, String, Calls, Arc
         target: target.clone(),
         visible: Arc::new(AtomicI32::new(0)),
         calls: calls.clone(),
+        connected,
+        simulator_address,
+        fresh_projects,
     }
     .into();
     let app_handle = state
@@ -308,6 +335,9 @@ fn headless_creation_rejects_visible_applications_and_viewer_keeps_same_com_sess
         target: Arc::new(AtomicI32::new(0)),
         visible: visible.clone(),
         calls: calls.clone(),
+        connected: 0,
+        simulator_address: "127.0.0.1",
+        fresh_projects: false,
     }
     .into();
     assert_eq!(
@@ -702,6 +732,131 @@ fn plc_connections_need_an_unlock_but_simulator_connections_do_not() {
             .collect::<Vec<_>>(),
         vec![14, 14, 19]
     );
+}
+
+const PROJECT: &str = "UnityProServer.IApplication.Project:get";
+const TRANSFER: &str = "UnityProServer.IProject.TransferAllPCtoPLC:method";
+const BUILD: &str = "UnityProServer.IProject.Build:method";
+
+fn reason(error: Error) -> String {
+    error.details.unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_project_is_traced_to_its_application_even_when_every_request_returns_another_proxy() {
+    let _apartment = Apartment::initialize().unwrap();
+    let mut state = policy_state(ExecutionPolicy::default());
+    let _other = add_policy_app(&mut state, 1);
+    let (app, _, calls, target) = add_policy_app_with(&mut state, 1, 0, "127.0.0.1", true);
+    let project =
+        app_call(&mut state, &app, PROJECT, BTreeMap::new()).unwrap()["return"]["$object"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    policy_call(&mut state, &project, TRANSFER).unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    // Its own application decides, not the other one that has the simulator.
+    target.store(0, Ordering::SeqCst);
+    assert!(policy_call(&mut state, &project, TRANSFER).is_err());
+    target.store(1, Ordering::SeqCst);
+    // Without its application nothing vouches for the project.
+    state
+        .run(
+            Action::Release { handle: app },
+            &Trace::new(1, "test", None),
+        )
+        .unwrap();
+    assert!(policy_call(&mut state, &project, TRANSFER).is_err());
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn building_while_connected_to_a_plc_needs_the_write_unlock() {
+    let _apartment = Apartment::initialize().unwrap();
+    let build_only = ExecutionPolicy {
+        allow_build: true,
+        ..Default::default()
+    };
+    // (target, connected, allowed)
+    for (target, connected, allowed) in [(0, 0, true), (1, 1, true), (0, 1, false), (0, -1, false)]
+    {
+        let mut state = policy_state(build_only);
+        let (_, project, calls, _) =
+            add_policy_app_with(&mut state, target, connected, "127.0.0.1", false);
+        let result = policy_call(&mut state, &project, BUILD);
+        assert_eq!(
+            result.is_ok(),
+            allowed,
+            "target {target}, connected {connected}"
+        );
+        assert_eq!(calls.lock().unwrap().len(), usize::from(allowed));
+        if let Err(error) = result {
+            assert_eq!(reason(error), "online_build_disabled");
+        }
+    }
+    let mut state = policy_state(ExecutionPolicy {
+        allow_plc_write: true,
+        ..build_only
+    });
+    let (_, project, _, _) = add_policy_app_with(&mut state, 0, 1, "127.0.0.1", false);
+    policy_call(&mut state, &project, BUILD).unwrap();
+}
+
+#[test]
+fn a_simulator_on_another_computer_is_treated_as_a_plc() {
+    const ADDRESS: &str = "UnityProServer.IApplication.SetSimulatorConnectionAddress:method";
+    const DRIVER: &str = "UnityProServer.IApplication.SetSimulatorConnectionDriver:method";
+    let _apartment = Apartment::initialize().unwrap();
+    let set = |name: &str, value: &str| BTreeMap::from([(name.to_owned(), json!(value))]);
+
+    let mut state = policy_state(ExecutionPolicy::default());
+    let (app, _, calls, _) = add_policy_app(&mut state, 1);
+    for ok in ["127.0.0.1", "localhost:505"] {
+        app_call(&mut state, &app, ADDRESS, set("NewSimulatorAddress", ok)).unwrap();
+    }
+    app_call(&mut state, &app, DRIVER, set("NewSimulatorDriver", "TCPIP")).unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    for (api, args) in [
+        (ADDRESS, set("NewSimulatorAddress", "192.0.2.10")),
+        (DRIVER, set("NewSimulatorDriver", "USB")),
+    ] {
+        let error = app_call(&mut state, &app, api, args).unwrap_err();
+        assert_eq!(reason(error), "simulator_not_on_this_computer");
+    }
+    assert_eq!(calls.lock().unwrap().len(), 3);
+
+    // The project may already carry such an address: opening and writing check it.
+    let (app, project, calls, _) = add_policy_app_with(&mut state, 1, 0, "192.0.2.10", false);
+    let open = connect(&project, json!("psrConnectToSimulator"));
+    let error = app_call(&mut state, &app, OPEN, open.clone()).unwrap_err();
+    assert_eq!(reason(error), "simulator_not_on_this_computer");
+    assert!(policy_call(&mut state, &project, TRANSFER).is_err());
+    assert!(calls.lock().unwrap().is_empty());
+
+    // The connection unlock opens it; writing still needs its own unlock.
+    let mut state = policy_state(ExecutionPolicy {
+        allow_plc_connection: true,
+        ..Default::default()
+    });
+    let (app, project, _, _) = add_policy_app_with(&mut state, 1, 0, "192.0.2.10", false);
+    app_call(
+        &mut state,
+        &app,
+        OPEN,
+        connect(&project, json!("psrConnectToSimulator")),
+    )
+    .unwrap();
+    app_call(
+        &mut state,
+        &app,
+        ADDRESS,
+        set("NewSimulatorAddress", "192.0.2.10"),
+    )
+    .unwrap();
+    assert!(policy_call(&mut state, &project, TRANSFER).is_err());
 }
 
 #[test]

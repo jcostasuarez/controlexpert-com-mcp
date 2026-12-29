@@ -2,6 +2,25 @@
 
 All notable changes to `controlexpert-com-mcp` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **SFC charts are part of the logic (`src/xef/parse.rs`, `xref.rs`, `edit.rs`)**: transitions, step actions, action times, step supervision times and jumps are modelled. Their variables count as used, an undeclared one is reported as `CE2005`, and rename and delete take them into account. Before, renaming a transition variable wrote a broken project and reported success.
+- **Rename and delete reach every reference**: section activation conditions, element aliases, the Device DDT of a module and `execAfter` are renamed too, and a variable that is only an alias or a Device DDT can no longer be deleted by accident.
+- **Sections in a missing task**: adding one is now an error that lists the existing tasks, instead of a section that never runs. New sections continue the `SectionOrder` of the task.
+- **Names over 32 characters** are rejected in edits and reported as `CE1001`/`CE1002`.
+- **Shortened answers keep their counters (`src/tools/mod.rs`)**: when an answer exceeds the size limit only lists are cut, at any depth, and `truncated_lists` says how many items each kept and had.
+- **Operator screens written by Control Expert are placed (`parse.rs`, `render.rs`)**: `(top,left,bottom,right)` descriptions are read, and the result tells how many objects could not be drawn. Colours and animations are still not reproduced.
+- **`ce://guide/codes` matches the validator**: both use one table (`DIAGNOSTIC_CODES`).
+- **Project ownership in the simulator check (`src/runtime/windows.rs`)**: a project is traced to the application it came from, so a verified simulator transfer no longer depends on how the reference was obtained.
+
+### Security
+- Building while the application is connected to a PLC changes that PLC: it now also needs `CE_MCP_ALLOW_PLC_WRITE=1`.
+- Without `CE_MCP_ALLOW_PLC_CONNECTION=1` the simulator must be on this computer (loopback address, `TCPIP` driver). Writes always check it.
+
+### Added
+- `ce_xef_validate` accepts `severity`, `offset` and `limit`, and lists errors first.
+
 ## [1.1.0] - 2026-12-01
 
 Comprehensive security, resilience, data-integrity, performance, LLM-ergonomics, and multi-version hardening release (197 passing tests, 0 Clippy warnings, smaller release binary with 15 fewer transitive crates).

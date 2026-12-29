@@ -225,10 +225,31 @@ pub fn pump_messages() {
         }
     }
 }
+fn simulator_endpoint_blocked(op: &Operation) -> Error {
+    policy::blocked(
+        op,
+        "simulator_not_on_this_computer",
+        policy::ENV_PLC_CONNECTION,
+        "Blocked: without the PLC connection unlock the simulator must be on this computer (127.0.0.1 or localhost, any port, over TCPIP).",
+    )
+}
+/// Adds to a policy error why the live check behind it could not be completed.
+fn with_verification(mut error: Error, cause: Option<Error>) -> Error {
+    if let Some(cause) = cause
+        && let Some(details) = error.details.as_mut().and_then(Value::as_object_mut)
+    {
+        details.insert("verification_error".into(), json!(cause));
+    }
+    error
+}
 struct Object {
     value: IUnknown,
     interface: Option<String>,
     serial: u64,
+    /// COM identity of the application this object was obtained from. Control
+    /// Expert can hand out a different proxy per request for the same project,
+    /// so comparing project identities alone misses the owner.
+    owner: Option<usize>,
 }
 pub struct State {
     catalog: Arc<Catalog>,
@@ -299,6 +320,7 @@ impl State {
                 value,
                 interface: interface.clone(),
                 serial: self.next_id,
+                owner: None,
             },
         );
         Ok(json!({"$object":handle,"interface":interface}))
@@ -360,7 +382,7 @@ impl State {
     /// A PLC connection flag lives as long as some handle still reaches that
     /// application; afterwards a reused COM address must not inherit it.
     fn forget_plc_connections(&mut self, released_apps: &[usize]) {
-        if released_apps.is_empty() || self.plc_connections.is_empty() {
+        if released_apps.is_empty() {
             return;
         }
         let remaining: HashSet<usize> = self
@@ -372,6 +394,11 @@ impl State {
         for identity in released_apps {
             if !remaining.contains(identity) {
                 self.plc_connections.remove(identity);
+                for object in self.objects.values_mut() {
+                    if object.owner == Some(*identity) {
+                        object.owner = None;
+                    }
+                }
             }
         }
     }
@@ -941,6 +968,7 @@ impl State {
                     }
                 }
             }
+            self.inherit_owner(handle, &self.handles_since(checkpoint))?;
             Ok(json!({"api_id":op.id,"return":value,"outputs":outputs}))
         })();
         if let Err(error) = &mut serialized {
@@ -981,17 +1009,39 @@ impl State {
             "note": format!("View of the agent session. Editing through COM remains available under the policy; the UI was opened with {}.", com.hmi_read_only_enum)
         }))
     }
-    fn project_uses_simulator(&mut self, project_handle: &str) -> Result<bool> {
+    /// Remembers which application the objects returned by a call belong to.
+    fn inherit_owner(&mut self, source: &str, new_handles: &[String]) -> Result<()> {
+        let source_object = self.object(source)?;
+        let owner = if source_object.interface.as_deref() == Some(self.com().application_interface)
+        {
+            Some(self.identity(source)?)
+        } else {
+            source_object.owner
+        };
+        for handle in new_handles {
+            if let Some(object) = self.objects.get_mut(handle) {
+                object.owner = owner;
+            }
+        }
+        Ok(())
+    }
+    /// Handle of the application that owns a project. A simulator selected in
+    /// another application must never authorize it.
+    fn owning_application(&mut self, project_handle: &str) -> Result<Option<String>> {
         let com = self.com();
-        // Compare COM identity against each application's CURRENT project.
-        // A simulator selected in another application must never authorize it.
-        let project: IUnknown = self.object(project_handle)?.value.cast()?;
         let apps: Vec<String> = self
             .objects
             .iter()
             .filter(|(_, object)| object.interface.as_deref() == Some(com.application_interface))
             .map(|(handle, _)| handle.clone())
             .collect();
+        if let Some(owner) = self.object(project_handle)?.owner {
+            return Ok(apps
+                .into_iter()
+                .find(|app| self.identity(app).is_ok_and(|id| id == owner)));
+        }
+        // Unknown origin: compare with each application's CURRENT project.
+        let project: IUnknown = self.object(project_handle)?.value.cast()?;
         let project_op = self
             .catalog
             .prepare(com.app_project_get_op, &BTreeMap::new())?;
@@ -1006,13 +1056,42 @@ impl State {
                 Ok(current.as_raw() == project.as_raw())
             })();
             self.release_handles(&self.handles_since(checkpoint));
-            // An inaccessible or closed application cannot authorize this transfer.
-            if !matches!(same_project, Ok(true)) {
-                continue;
+            // An inaccessible or closed application cannot authorize this call.
+            if matches!(same_project, Ok(true)) {
+                return Ok(Some(app));
             }
-            return self.application_targets_simulator(&app);
         }
-        Ok(false)
+        Ok(None)
+    }
+    fn project_uses_simulator(&mut self, project_handle: &str) -> Result<bool> {
+        match self.owning_application(project_handle)? {
+            Some(app) => self.application_targets_simulator(&app),
+            None => Ok(false),
+        }
+    }
+    /// True when a build cannot reach a controller: the owning application is
+    /// offline or connected to the simulator of this computer.
+    fn build_stays_off_plc(&mut self, project_handle: &str) -> Result<bool> {
+        let Some(app) = self.owning_application(project_handle)? else {
+            return Ok(false);
+        };
+        let connected_op = self
+            .catalog
+            .prepare(self.com().app_is_connected_get_op, &BTreeMap::new())?;
+        let connected = self.call(&app, &connected_op, &BTreeMap::new())?;
+        if connected["return"] == json!(0) {
+            return Ok(true);
+        }
+        self.application_targets_simulator(&app)
+    }
+    fn simulator_is_local(&mut self, app: &str) -> Result<bool> {
+        let address_op = self
+            .catalog
+            .prepare(self.com().app_simulator_address_get_op, &BTreeMap::new())?;
+        let address = self.call(app, &address_op, &BTreeMap::new())?;
+        Ok(address["return"]
+            .as_str()
+            .is_some_and(policy::is_loopback_address))
     }
     fn application_targets_simulator(&mut self, app: &str) -> Result<bool> {
         let com = self.com();
@@ -1028,7 +1107,10 @@ impl State {
             .catalog
             .symbolic_enum(&target_op.return_type, com.simulator_target_enum)?;
         let result = self.call(app, &target_op, &BTreeMap::new())?;
-        Ok(result["return"] == simulator)
+        if result["return"] != simulator {
+            return Ok(false);
+        }
+        self.simulator_is_local(app)
     }
     /// Checks that need the call arguments or the live application state.
     /// Returns, for TargetConnectionOpen, whether the target is a PLC.
@@ -1069,7 +1151,39 @@ impl State {
                         ),
                     ));
                 }
+                if !to_plc
+                    && !self.policy.allow_plc_connection
+                    && !self.simulator_is_local(handle)?
+                {
+                    return Err(simulator_endpoint_blocked(op));
+                }
                 Ok(Some(to_plc))
+            }
+            Restriction::SimulatorEndpoint if !self.policy.allow_plc_connection => {
+                let text = |name: &str| arguments.get(name).and_then(Value::as_str);
+                let allowed = text(com.simulator_address_param)
+                    .is_some_and(policy::is_loopback_address)
+                    || text(com.simulator_driver_param)
+                        .is_some_and(|d| d.trim().eq_ignore_ascii_case(com.simulator_driver));
+                if allowed {
+                    Ok(None)
+                } else {
+                    Err(simulator_endpoint_blocked(op))
+                }
+            }
+            Restriction::Build if !self.policy.allow_plc_write => {
+                match self.build_stays_off_plc(handle) {
+                    Ok(true) => Ok(None),
+                    verification => Err(with_verification(
+                        policy::blocked(
+                            op,
+                            "online_build_disabled",
+                            policy::ENV_PLC_WRITE,
+                            "Blocked: the application is connected to a PLC, or it could not be verified that it is not. An online build changes the running PLC.",
+                        ),
+                        verification.err(),
+                    )),
+                }
             }
             Restriction::PlcWrite {
                 simulator_exempt: true,
@@ -1081,28 +1195,15 @@ impl State {
                 };
                 match verification {
                     Ok(true) => Ok(None),
-                    verification => {
-                        let mut error = policy::blocked(
+                    verification => Err(with_verification(
+                        policy::blocked(
                             op,
                             "plc_write_disabled_or_target_unverified",
                             policy::ENV_PLC_WRITE,
                             "Blocked: the simulator target of the owning application could not be verified. Writing to a PLC requires an explicit unlock.",
-                        );
-                        if let Err(cause) = verification {
-                            let cause = json!(cause);
-                            if let Some(details) =
-                                error.details.as_mut().and_then(Value::as_object_mut)
-                            {
-                                details.insert("verification_error".into(), cause);
-                            } else {
-                                let original = error.details.take();
-                                error.details = Some(
-                                    json!({"original_details":original,"verification_error":cause}),
-                                );
-                            }
-                        }
-                        Err(error)
-                    }
+                        ),
+                        verification.err(),
+                    )),
                 }
             }
             _ => Ok(None),

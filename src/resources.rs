@@ -1,6 +1,6 @@
 //! MCP resources (reference guides) to keep tool descriptions and instructions compact.
 
-use crate::{config::ToolProfile, error::ErrorCode};
+use crate::{config::ToolProfile, error::ErrorCode, xef::validate::DIAGNOSTIC_CODES};
 use rmcp::ErrorData as McpError;
 use rmcp::model::{
     ListResourceTemplatesResult, ListResourcesResult, ReadResourceResult, Resource,
@@ -128,26 +128,19 @@ pub fn render_codes_and_policy_guide() -> String {
         "# Control Expert MCP Error, Validation & ST-Lint Code Reference\n\n\
          ## Static Validation & ST-Lint Codes (`CE1001`–`CE4001`)\n\n\
          | Code | Area | Severity | Meaning |\n\
-         | --- | --- | --- | --- |\n\
-         | `CE1001` | Identifiers | Error | Invalid IEC 61131-3 identifier on a DDT or DFB name |\n\
-         | `CE1002` | Identifiers | Error | Invalid IEC 61131-3 identifier on a variable name |\n\
-         | `CE1010` | Identifiers | Error | Case-insensitive duplicate name (DDT, DFB, variable, or section) |\n\
-         | `CE1020` | Types | Error | Unknown or undefined data type referenced by a variable or DDT/DFB field |\n\
-         | `CE1030` | Memory | Error | Exact duplicate topological address (`%I`, `%Q`, `%M`, `%MW`, `%MD`, `%MF`) |\n\
-         | `CE1031` | Memory | Warning | Malformed or unrecognized topological address syntax |\n\
-         | `CE1032` | Memory | Error | Overlapping 32-bit/16-bit `%MW`/`%MD`/`%MF` memory word allocation |\n\
-         | `CE2001` | ST Lint | Error | Unterminated ST comment (`(* ... *)`) |\n\
-         | `CE2002` | ST Lint | Error | Unterminated ST string literal |\n\
-         | `CE2003` | ST Lint | Error | Unbalanced or mismatched ST control block (`IF`/`FOR`/`WHILE`/`CASE`/`REPEAT`/`END_*`) |\n\
-         | `CE2004` | ST Lint | Error | Write assignment (`:=` or `=>`) to a constant (`IsConstant=-1`) variable |\n\
-         | `CE2005` | ST / Program | Warning/Error | Undeclared or broken variable reference in program logic |\n\
-         | `CE2010` | Tasks | Error | Task schedule references a section that does not exist in `<program>` |\n\
-         | `CE2011` | Tasks | Warning | Program section is not scheduled in any task (`MAST`, `FAST`, `AUX*`, `SAFE`) |\n\
-         | `CE3001` | Animation Tables | Warning | Broken variable reference inside an animation table |\n\
-         | `CE3010` | Operator Screens | Warning | Broken `varAnim`/`varPilot` variable reference inside an `<IOScreen>` |\n\
-         | `CE3020` | Functional Modules | Warning | Missing or broken `FMId` reference |\n\
-         | `CE4001` | Audit | Info/Warning | Unused variable detected (when `include_unused: true`) |\n\n\
-         ## MCP Error Codes (`error.code`)\n\n\
+         | --- | --- | --- | --- |\n",
+    );
+    for c in DIAGNOSTIC_CODES {
+        md.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            c.code,
+            c.area,
+            c.severities.join("/"),
+            c.meaning
+        ));
+    }
+    md.push_str(
+        "\n## MCP Error Codes (`error.code`)\n\n\
          | Code | Actionable Recovery Hint |\n\
          | --- | --- |\n",
     );

@@ -451,6 +451,7 @@ fn parse_variable(node: roxmltree::Node) -> Variable {
         initial_value: None,
         attributes: BTreeMap::new(),
         element_inits: BTreeMap::new(),
+        element_aliases: BTreeMap::new(),
     };
     for child in elements(node) {
         match child.tag_name().name() {
@@ -464,7 +465,12 @@ fn parse_variable(node: roxmltree::Node) -> Variable {
                 var.initial_value = child.attribute("value").map(str::to_owned);
             }
             "instanceElementDesc" => {
-                collect_instance_inits(child, "", &mut var.element_inits);
+                collect_instance_elements(
+                    child,
+                    "",
+                    &mut var.element_inits,
+                    &mut var.element_aliases,
+                );
             }
             _ => {}
         }
@@ -472,7 +478,12 @@ fn parse_variable(node: roxmltree::Node) -> Variable {
     var
 }
 
-fn collect_instance_inits(node: roxmltree::Node, prefix: &str, out: &mut BTreeMap<String, String>) {
+fn collect_instance_elements(
+    node: roxmltree::Node,
+    prefix: &str,
+    inits: &mut BTreeMap<String, String>,
+    aliases: &mut BTreeMap<String, String>,
+) {
     let name = node.attribute("name").unwrap_or_default();
     let full = if prefix.is_empty() {
         name.to_owned()
@@ -485,10 +496,19 @@ fn collect_instance_inits(node: roxmltree::Node, prefix: &str, out: &mut BTreeMa
         match child.tag_name().name() {
             "value" => {
                 if let Some(t) = element_text(child) {
-                    out.insert(full.clone(), t);
+                    inits.insert(full.clone(), t);
                 }
             }
-            "instanceElementDesc" => collect_instance_inits(child, &full, out),
+            "attribute"
+                if child
+                    .attribute("name")
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Alias")) =>
+            {
+                if let Some(alias) = opt_attr(child, "value") {
+                    aliases.insert(full.clone(), alias);
+                }
+            }
+            "instanceElementDesc" => collect_instance_elements(child, &full, inits, aliases),
             _ => {}
         }
     }
@@ -712,15 +732,7 @@ fn parse_sfc_program(node: roxmltree::Node) -> SectionDef {
     for child in elements(node) {
         match child.tag_name().name() {
             "crypted" => sec.body.encrypted = true,
-            "chartSource" | "macroSource" => {
-                for desc in child.descendants().filter(|n| n.is_element()) {
-                    if desc.tag_name().name() == "step"
-                        && let Some(step_name) = opt_attr(desc, "stepName")
-                    {
-                        sec.body.sfc_steps.push(step_name);
-                    }
-                }
-            }
+            "chartSource" | "macroSource" => parse_sfc_chart(child, &mut sec.body),
             "actionSource" | "transitionSource" => {
                 let kind = if child.tag_name().name() == "actionSource" {
                     "action"
@@ -742,6 +754,81 @@ fn parse_sfc_program(node: roxmltree::Node) -> SectionDef {
         }
     }
     sec
+}
+
+fn parse_sfc_chart(chart: roxmltree::Node, body: &mut SectionBody) {
+    for node in chart.descendants().filter(|n| n.is_element()) {
+        match node.tag_name().name() {
+            "step" => {
+                let step = node.attribute("stepName").unwrap_or_default();
+                if !step.is_empty() {
+                    body.sfc_steps.push(step.to_owned());
+                }
+                if let Some(variable) = child_name(node, "varName") {
+                    body.sfc_step_times.push(SfcStepTimes {
+                        step: step.to_owned(),
+                        variable,
+                    });
+                }
+                for action in elements(node).filter(|n| n.tag_name().name() == "action") {
+                    let (kind, name) = elements(action)
+                        .find(|n| n.tag_name().name() == "actionName")
+                        .and_then(sfc_operand)
+                        .unwrap_or_default();
+                    body.sfc_actions.push(SfcStepAction {
+                        step: step.to_owned(),
+                        qualifier: action.attribute("qualifier").unwrap_or_default().to_owned(),
+                        kind,
+                        name,
+                        time: elements(action)
+                            .find(|n| n.tag_name().name() == "tValue")
+                            .and_then(|t| child_name(t, "tVariable")),
+                    });
+                }
+            }
+            "transition" => {
+                let condition =
+                    elements(node).find(|n| n.tag_name().name() == "transitionCondition");
+                let (kind, name) = match condition.and_then(sfc_operand) {
+                    Some((kind, name)) => (kind, Some(name)),
+                    None => ("none".to_owned(), None),
+                };
+                body.sfc_transitions.push(SfcTransition {
+                    kind,
+                    condition: name,
+                    inverted: condition
+                        .and_then(|c| c.attribute("invertLogic"))
+                        .is_some_and(|v| v == "true" || v == "1"),
+                    comment: child_text(node, "comment"),
+                });
+            }
+            "jumpSFC" => {
+                if let Some(target) = opt_attr(node, "stepName") {
+                    body.sfc_jumps.push(target);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Trimmed text of the child `tag`; `None` when missing or empty.
+fn child_name(node: roxmltree::Node, tag: &str) -> Option<String> {
+    child_text(node, tag)
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+
+/// Kind and text of the operand inside `<actionName>` or `<transitionCondition>`.
+fn sfc_operand(node: roxmltree::Node) -> Option<(String, String)> {
+    [
+        ("variableName", "variable"),
+        ("sectionName", "section"),
+        ("boolLiteral", "literal"),
+        ("directAddress", "address"),
+    ]
+    .into_iter()
+    .find_map(|(tag, kind)| child_name(node, tag).map(|name| (kind.to_owned(), name)))
 }
 
 fn parse_ll984_program(node: roxmltree::Node) -> SectionDef {
@@ -1155,7 +1242,12 @@ fn parse_screen_node(node: roxmltree::Node, family: Option<&str>) -> ScreenDef {
         let idx = screen.objects.len();
         screen.objects.push(ScreenObject {
             index: idx,
-            kind: classify_screen_object_id(&object_id).to_owned(),
+            kind: if description.trim_start().starts_with('(') {
+                classify_bracketed_object_id(&object_id)
+            } else {
+                classify_screen_object_id(&object_id)
+            }
+            .to_owned(),
             object_id,
             description,
             x: decoded.x,
@@ -1180,7 +1272,13 @@ pub struct DecodedScreenObject {
 
 /// Decodes Control Expert `<object description="..."/>` proprietary string format.
 /// Typically starts with integer coordinates (`x1 y1 x2 y2 ...`) and puts caption/texts between `|` separators.
+///
+/// Files written by Control Expert start with `(top,left,bottom,right)` instead, followed by
+/// styles and `|caption|font|`.
 pub fn decode_screen_object_desc(desc: &str) -> DecodedScreenObject {
+    if let Some(found) = decode_bracketed_desc(desc) {
+        return found;
+    }
     let mut parts = desc.split('|');
     let head = parts.next().unwrap_or("");
     let nums: Vec<i32> = head
@@ -1220,6 +1318,43 @@ pub fn decode_screen_object_desc(desc: &str) -> DecodedScreenObject {
         width: w,
         height: h,
         texts,
+    }
+}
+
+fn decode_bracketed_desc(desc: &str) -> Option<DecodedScreenObject> {
+    let (rect, rest) = desc.trim_start().strip_prefix('(')?.split_once(')')?;
+    let nums: Vec<i32> = rect
+        .split(',')
+        .map(|t| t.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    let [top, left, bottom, right] = nums[..] else {
+        return None;
+    };
+    let caption = rest.split('|').nth(1).map(str::trim).unwrap_or_default();
+    Some(DecodedScreenObject {
+        x: Some(left.min(right)),
+        y: Some(top.min(bottom)),
+        width: Some(right.saturating_sub(left).saturating_abs()),
+        height: Some(bottom.saturating_sub(top).saturating_abs()),
+        texts: if caption.is_empty() {
+            Vec::new()
+        } else {
+            vec![caption.to_owned()]
+        },
+    })
+}
+
+/// Object numbers seen in files written by Control Expert 15.1; the rest are
+/// reported as `widget`.
+fn classify_bracketed_object_id(id: &str) -> &'static str {
+    match id {
+        "10" => "line",
+        "11" => "rectangle",
+        "12" => "ellipse",
+        "14" => "polygon",
+        "15" => "text",
+        "18" => "button",
+        _ => "widget",
     }
 }
 

@@ -1,7 +1,9 @@
 //! Project-wide cross-reference engine, unused audit, and rename impact preview for Control Expert exchange files.
 
 use super::model::{ProjectDoc, SectionBody};
-use super::st_lint::{extract_il_uses, extract_st_uses, is_builtin_func, is_valid_iec_identifier};
+use super::st_lint::{
+    extract_il_uses, extract_st_uses, is_builtin_func, is_valid_iec_identifier, length_note,
+};
 use crate::suggest::suggest_similar;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -490,6 +492,45 @@ fn scan_section_body<F>(
         }
     }
 
+    let mut chart_use = |text: &str, main_role: &str, detail: String| {
+        for (use_idx, u) in extract_st_uses(text).into_iter().enumerate() {
+            record(
+                &u.root,
+                ReferenceSite {
+                    container_kind: container_kind.into(),
+                    container: container.into(),
+                    task: task.map(str::to_owned),
+                    language: Some(language.into()),
+                    role: if use_idx == 0 { main_role } else { "read" }.into(),
+                    line: None,
+                    detail: Some(detail.clone()),
+                },
+                false,
+                locals,
+            );
+        }
+    };
+    for (idx, t) in body.sfc_transitions.iter().enumerate() {
+        if t.kind == "variable"
+            && let Some(name) = &t.condition
+        {
+            let not = if t.inverted { " (inverted)" } else { "" };
+            chart_use(name, "read", format!("transition#{idx}{not}"));
+        }
+    }
+    for a in &body.sfc_actions {
+        let place = format!("step {} action {}", a.step, a.qualifier);
+        if a.kind == "variable" {
+            chart_use(&a.name, "write", place.clone());
+        }
+        if let Some(time) = &a.time {
+            chart_use(time, "read", format!("{place} time"));
+        }
+    }
+    for t in &body.sfc_step_times {
+        chart_use(&t.variable, "read", format!("step {} times", t.step));
+    }
+
     for part in &body.sfc_parts {
         let sub_container = format!("{container}/{}[{}]", part.kind, part.name);
         let owned_locals;
@@ -613,6 +654,32 @@ pub fn unused_audit(doc: &ProjectDoc) -> UnusedAuditReport {
     }
 }
 
+/// Elements of other variables that carry `name` as their alias. They are kept
+/// apart from the cross-references: an alias alone does not make a variable used.
+fn alias_sites(doc: &ProjectDoc, name: &str) -> Vec<ReferenceSite> {
+    let mut sites = Vec::new();
+    for v in &doc.variables {
+        for (path, alias) in &v.element_aliases {
+            if alias.eq_ignore_ascii_case(name) {
+                sites.push(ReferenceSite {
+                    container_kind: "variable".into(),
+                    container: if path.starts_with('[') {
+                        format!("{}{path}", v.name)
+                    } else {
+                        format!("{}.{path}", v.name)
+                    },
+                    task: None,
+                    language: None,
+                    role: "alias".into(),
+                    line: None,
+                    detail: None,
+                });
+            }
+        }
+    }
+    sites
+}
+
 /// Previews the impact of renaming a variable across the entire project.
 pub fn rename_preview(doc: &ProjectDoc, old_name: &str, new_name: &str) -> RenamePreview {
     let valid_identifier = is_valid_iec_identifier(new_name);
@@ -627,12 +694,13 @@ pub fn rename_preview(doc: &ProjectDoc, old_name: &str, new_name: &str) -> Renam
             .any(|v| v.name.eq_ignore_ascii_case(new_name));
 
     let xref = build_cross_references(doc);
-    let sites = xref
+    let mut sites = xref
         .references
         .into_iter()
         .find(|r| r.variable.eq_ignore_ascii_case(old_name))
         .map(|r| r.sites)
         .unwrap_or_default();
+    sites.extend(alias_sites(doc, old_name));
 
     let mut containers: Vec<String> = sites
         .iter()
@@ -649,7 +717,8 @@ pub fn rename_preview(doc: &ProjectDoc, old_name: &str, new_name: &str) -> Renam
     }
     if !valid_identifier {
         warnings.push(format!(
-            "`{new_name}` is not a valid IEC 61131-3 identifier (or is a reserved keyword)"
+            "`{new_name}` is not a valid IEC 61131-3 identifier (or is a reserved keyword){}",
+            length_note(new_name)
         ));
     }
     if collision {

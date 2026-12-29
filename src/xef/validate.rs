@@ -2,7 +2,7 @@
 //! with topological address overlap detection, ST lint integration, validation diff, and SARIF 2.1.0 output.
 
 use super::model::{DdtDef, ProjectDoc, SectionBody, SfcPart};
-use super::st_lint::{is_builtin_type, is_valid_iec_identifier, lint_st};
+use super::st_lint::{is_builtin_type, is_valid_iec_identifier, length_note, lint_st};
 use super::xref::build_cross_references;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,126 @@ impl ValidateOptions {
     }
 }
 
+/// One diagnostic code, the severities it is reported with and what it means.
+pub struct DiagnosticCode {
+    pub code: &'static str,
+    pub area: &'static str,
+    pub severities: &'static [&'static str],
+    pub meaning: &'static str,
+}
+
+/// The only list of diagnostic codes: `ce://guide/codes` is written from it.
+pub const DIAGNOSTIC_CODES: &[DiagnosticCode] = &[
+    DiagnosticCode {
+        code: "CE1001",
+        area: "Identifiers",
+        severities: &["error"],
+        meaning: "Invalid name of a DDT or DFB, including names over 32 characters",
+    },
+    DiagnosticCode {
+        code: "CE1002",
+        area: "Identifiers",
+        severities: &["error"],
+        meaning: "Invalid name of a variable, including names over 32 characters",
+    },
+    DiagnosticCode {
+        code: "CE1010",
+        area: "Identifiers",
+        severities: &["error"],
+        meaning: "Duplicate name, ignoring case (DDT, DFB, variable or section)",
+    },
+    DiagnosticCode {
+        code: "CE1020",
+        area: "Types",
+        severities: &["warning"],
+        meaning: "Data type that this file does not declare; it may come from a library",
+    },
+    DiagnosticCode {
+        code: "CE1030",
+        area: "Memory",
+        severities: &["warning"],
+        meaning: "Two variables on exactly the same topological address",
+    },
+    DiagnosticCode {
+        code: "CE1031",
+        area: "Memory",
+        severities: &["error"],
+        meaning: "Malformed topological address",
+    },
+    DiagnosticCode {
+        code: "CE1032",
+        area: "Memory",
+        severities: &["error"],
+        meaning: "Overlapping `%MW`/`%MD`/`%MF` words",
+    },
+    DiagnosticCode {
+        code: "CE2001",
+        area: "ST lint",
+        severities: &["error"],
+        meaning: "Unterminated ST comment",
+    },
+    DiagnosticCode {
+        code: "CE2002",
+        area: "ST lint",
+        severities: &["error"],
+        meaning: "Unterminated ST string literal",
+    },
+    DiagnosticCode {
+        code: "CE2003",
+        area: "ST lint",
+        severities: &["error"],
+        meaning: "Unbalanced ST block (`IF`/`FOR`/`WHILE`/`CASE`/`REPEAT`)",
+    },
+    DiagnosticCode {
+        code: "CE2004",
+        area: "ST lint",
+        severities: &["error"],
+        meaning: "Write to a constant",
+    },
+    DiagnosticCode {
+        code: "CE2005",
+        area: "Program",
+        severities: &["error", "warning"],
+        meaning: "Undeclared variable in the logic, SFC charts included; warning for an unknown function or block call",
+    },
+    DiagnosticCode {
+        code: "CE2010",
+        area: "Tasks",
+        severities: &["error"],
+        meaning: "A task lists a section that does not exist",
+    },
+    DiagnosticCode {
+        code: "CE2011",
+        area: "Tasks",
+        severities: &["warning"],
+        meaning: "Section that no task runs",
+    },
+    DiagnosticCode {
+        code: "CE3001",
+        area: "Animation tables",
+        severities: &["error"],
+        meaning: "Undeclared variable in an animation table",
+    },
+    DiagnosticCode {
+        code: "CE3010",
+        area: "Operator screens",
+        severities: &["error"],
+        meaning: "Undeclared variable in a screen object",
+    },
+    DiagnosticCode {
+        code: "CE3020",
+        area: "Functional modules",
+        severities: &["warning"],
+        meaning: "Unknown `FMId`",
+    },
+    DiagnosticCode {
+        code: "CE4001",
+        area: "Audit",
+        severities: &["warning"],
+        meaning: "Variable declared and never used (with `include_unused: true`)",
+    },
+];
+
 pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationReport {
     let mut diags: Vec<ValidationDiagnostic> = Vec::new();
 
@@ -69,7 +189,11 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 severity: "error".into(),
                 category: "types".into(),
                 location: format!("DDT:{}", ddt.name),
-                message: format!("Invalid DDT identifier `{}`", ddt.name),
+                message: format!(
+                    "Invalid DDT identifier `{}`{}",
+                    ddt.name,
+                    length_note(&ddt.name)
+                ),
                 hint: Some(
                     "Use a valid IEC 61131-3 identifier that is not a reserved keyword.".into(),
                 ),
@@ -104,7 +228,11 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 severity: "error".into(),
                 category: "types".into(),
                 location: format!("DFB:{}", dfb.name),
-                message: format!("Invalid DFB identifier `{}`", dfb.name),
+                message: format!(
+                    "Invalid DFB identifier `{}`{}",
+                    dfb.name,
+                    length_note(&dfb.name)
+                ),
                 hint: None,
             });
         }
@@ -211,7 +339,11 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 severity: "error".into(),
                 category: "variables".into(),
                 location: format!("Variable:{}", v.name),
-                message: format!("Invalid variable identifier `{}`", v.name),
+                message: format!(
+                    "Invalid variable identifier `{}`{}",
+                    v.name,
+                    length_note(&v.name)
+                ),
                 hint: Some("Variable names must be valid IEC 61131-3 identifiers.".into()),
             });
         }

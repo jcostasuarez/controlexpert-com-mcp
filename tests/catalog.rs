@@ -74,6 +74,8 @@ fn catalog_is_complete_and_interfaces_exist() {
             com.app_is_visible_get_op,
             com.app_project_get_op,
             com.app_select_target_get_op,
+            com.app_is_connected_get_op,
+            com.app_simulator_address_get_op,
             com.app_target_connection_close_op,
             com.display_start_op,
         ] {

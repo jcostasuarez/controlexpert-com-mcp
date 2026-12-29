@@ -127,6 +127,11 @@ impl PolicySummary {
                 allowed: policy.allow_plc_connection,
                 simulator_exempt: Some(simulator_exempt),
             },
+            Restriction::SimulatorEndpoint => Self {
+                restriction: Some("simulator_endpoint"),
+                allowed: true,
+                simulator_exempt: Some(true),
+            },
             Restriction::PlcWrite { simulator_exempt } => Self {
                 restriction: Some("plc_write"),
                 allowed: policy.allow_plc_write,

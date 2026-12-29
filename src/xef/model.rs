@@ -80,6 +80,9 @@ pub struct Variable {
     /// Initialized nested structure/array elements (`name -> value`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub element_inits: BTreeMap<String, String>,
+    /// Variables mapped onto nested elements (`element path -> alias variable`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub element_aliases: BTreeMap<String, String>,
 }
 
 impl Variable {
@@ -228,6 +231,39 @@ pub struct SfcPart {
     pub body: SectionBody,
 }
 
+/// One `<transition>` of an SFC chart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SfcTransition {
+    /// What decides it: `variable`, `section`, `literal`, `address` or `none`.
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub inverted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// One action attached to an SFC step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SfcStepAction {
+    pub step: String,
+    pub qualifier: String,
+    /// `variable`, `section` or `address`.
+    pub kind: String,
+    pub name: String,
+    /// Time variable of the qualifiers that take one (`L`, `D`, `DS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+}
+
+/// Variable holding the supervision times of an SFC step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SfcStepTimes {
+    pub step: String,
+    pub variable: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SectionBody {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,6 +276,15 @@ pub struct SectionBody {
     pub ld_elements: Vec<LdContactOrCoil>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sfc_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sfc_transitions: Vec<SfcTransition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sfc_actions: Vec<SfcStepAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sfc_step_times: Vec<SfcStepTimes>,
+    /// Target step of each jump.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sfc_jumps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sfc_parts: Vec<SfcPart>,
     #[serde(default)]
@@ -446,6 +491,10 @@ impl ProjectDoc {
                     .iter()
                     .map(|(k, val)| k.capacity() + val.capacity() + 64)
                     .sum::<usize>()
+                + v.element_aliases
+                    .iter()
+                    .map(|(k, val)| k.capacity() + val.capacity() + 64)
+                    .sum::<usize>()
         }
 
         fn section_body_bytes(b: &SectionBody) -> usize {
@@ -463,7 +512,32 @@ impl ProjectDoc {
                 + b.ld_elements.capacity() * size_of::<LdContactOrCoil>()
                 + b.sfc_steps
                     .iter()
+                    .chain(&b.sfc_jumps)
                     .map(|s| size_of::<String>() + s.capacity())
+                    .sum::<usize>()
+                + b.sfc_transitions
+                    .iter()
+                    .map(|t| {
+                        size_of::<SfcTransition>()
+                            + t.kind.capacity()
+                            + opt_str_bytes(&t.condition)
+                            + opt_str_bytes(&t.comment)
+                    })
+                    .sum::<usize>()
+                + b.sfc_actions
+                    .iter()
+                    .map(|a| {
+                        size_of::<SfcStepAction>()
+                            + a.step.capacity()
+                            + a.qualifier.capacity()
+                            + a.kind.capacity()
+                            + a.name.capacity()
+                            + opt_str_bytes(&a.time)
+                    })
+                    .sum::<usize>()
+                + b.sfc_step_times
+                    .iter()
+                    .map(|t| size_of::<SfcStepTimes>() + t.step.capacity() + t.variable.capacity())
                     .sum::<usize>()
                 + b.sfc_parts
                     .iter()
