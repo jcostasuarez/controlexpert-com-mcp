@@ -316,6 +316,7 @@ pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
         variables: Vec::new(),
         ddts: Vec::new(),
         dfbs: Vec::new(),
+        library_blocks: Vec::new(),
         tasks: Vec::new(),
         sections: Vec::new(),
         functional_modules: Vec::new(),
@@ -377,6 +378,12 @@ pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
             }
             "DDTSource" => proj.ddts.push(parse_ddt(child)),
             "FBSource" => proj.dfbs.push(parse_dfb(child)),
+            "EFSource" => proj
+                .library_blocks
+                .push(parse_library_block(child, "nameOfEFType")),
+            "EFBSource" => proj
+                .library_blocks
+                .push(parse_library_block(child, "nameOfEFBType")),
             "program" => proj.sections.push(parse_program(child)),
             "SFCProgram" => proj.sections.push(parse_sfc_program(child)),
             "LL984Program" => proj.sections.push(parse_ll984_program(child)),
@@ -516,6 +523,31 @@ fn parse_ddt(node: roxmltree::Node) -> DdtDef {
         }
     }
     ddt
+}
+
+fn parse_library_block(node: roxmltree::Node, name_attr: &str) -> LibraryBlock {
+    let mut block = LibraryBlock {
+        name: node.attribute(name_attr).unwrap_or_default().to_owned(),
+        ..Default::default()
+    };
+    for list in node.descendants().filter(|n| n.is_element()) {
+        let pins = match list.tag_name().name() {
+            "inputParameters" => &mut block.inputs,
+            "inOutParameters" => &mut block.inouts,
+            "outputParameters" => &mut block.outputs,
+            _ => continue,
+        };
+        for v in elements(list).filter(|n| n.tag_name().name() == "variables") {
+            let var = parse_variable(v);
+            // The hidden parameter `nin` counts the inputs of an extensible block.
+            if var.attributes.contains_key("IsVariableHidden") {
+                block.extensible |= var.name.eq_ignore_ascii_case("nin");
+            } else {
+                pins.push(var.name);
+            }
+        }
+    }
+    block
 }
 
 fn parse_dfb(node: roxmltree::Node) -> DfbDef {
@@ -886,6 +918,10 @@ fn parse_ffb_block(node: roxmltree::Node) -> FbdBlock {
         instance_name: opt_attr(node, "instanceName"),
         pos_x: None,
         pos_y: None,
+        extra_pins: node
+            .attribute("additionnalPinNumber")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_default(),
         inputs: Vec::new(),
         outputs: Vec::new(),
     };
