@@ -2,8 +2,9 @@
 //! enforcing [`PathPolicy`] and cooperative cancellation.
 
 use crate::{
-    config::{is_strictly_absolute, write_file_checked},
+    config::is_strictly_absolute,
     error::{Error, ErrorCode, Result as CeResult},
+    files::write_file_checked,
     server::Server,
     server_params::{CsvMode, XefBatchParams, XefDocExportParams, XefVariablesCsvParams},
     tools::{EXCHANGE_WRITE_EXTS, check_cancelled, load_xef_from_cache, run_blocking_with_ctx},

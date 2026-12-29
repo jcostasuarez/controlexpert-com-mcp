@@ -1,16 +1,15 @@
 //! Pure-Rust offline XML/ZEF editor, CSV import/export, and atomic multi-step batch engine.
 
 use super::model::ProjectDoc;
-use super::parse::{
-    load_xml_from_path, normalize_xml_prolog_to_utf8, parse_file, parse_xml,
-    validate_zef_entry_name,
-};
+use super::parse::{load_xml_from_path, parse_file, parse_xml, validate_zef_entry_name};
 use super::references::{Place, Slot, places_in};
 use super::st_lint::{is_valid_iec_identifier, length_note};
 use super::validate::{ValidateOptions, ValidationDiff, diff_validations, validate_project};
+use super::xml::{normalize_prolog_to_utf8, xml_escape_attr, xml_escape_text};
 use super::xref::build_cross_references;
 use crate::config::check_write_allowed;
 use crate::error::{Error, ErrorCode, Result};
+use crate::files;
 use crate::suggest::format_suggestions;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,9 +17,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -220,34 +216,6 @@ fn default_mast() -> String {
 }
 fn default_st() -> String {
     "ST".into()
-}
-
-pub fn xml_escape_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-pub fn xml_escape_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 fn render_variable_xml(
@@ -1350,50 +1318,7 @@ fn csv_field(s: &str) -> String {
 }
 
 /// Writes `bytes` to `path` and flushes them to stable storage.
-fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<()> {
-    let werr = |e: std::io::Error| {
-        Error::new(
-            ErrorCode::FileError,
-            format!("Could not write temporary file {}: {e}", path.display()),
-        )
-    };
-    let mut file = std::fs::File::create(path).map_err(werr)?;
-    file.write_all(bytes).map_err(werr)?;
-    file.sync_all().map_err(werr)
-}
-
 /// Atomically replaces `to` with `from` (same directory). Never falls back to a non-atomic copy.
-#[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    use windows::core::PCWSTR;
-
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let (src, dst) = (wide(from), wide(to));
-    // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src.as_ptr()),
-            PCWSTR(dst.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(std::io::Error::other)
-}
-
-#[cfg(not(windows))]
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::rename(from, to)
-}
-
 /// Atomically writes XML (or repacked `.ZEF` preserving extra DTM/FDT entries), verifies roundtrip parse, and renames.
 ///
 /// Text is always written as UTF-8; a non-UTF-8 `encoding="..."` in the XML declaration is rewritten
@@ -1417,27 +1342,28 @@ pub fn write_exchange_atomic(
             parent.display()
         )));
     }
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{}.mcp-tmp-{}-{seq}",
-        dest_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("exchange"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
+    let tmp_path = files::temp_sibling(dest_path)?;
 
     let dest_is_zef = dest_path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zef"))
         || (dest_path == source_path && from_zef);
 
-    let xml_text = normalize_xml_prolog_to_utf8(new_xml);
+    let xml_text = normalize_prolog_to_utf8(new_xml);
     let write_res = if dest_is_zef {
         write_zef_file(source_path, &tmp_path, &xml_text, from_zef, zef_xml_entry)
     } else {
-        write_file_synced(&tmp_path, xml_text.as_bytes())
+        files::create_new(&tmp_path)
+            .and_then(|mut f| {
+                f.write_all(xml_text.as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::FileError,
+                    format!("Could not write temporary file {}: {e}", tmp_path.display()),
+                )
+            })
     };
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1453,19 +1379,7 @@ pub fn write_exchange_atomic(
         ));
     }
 
-    // Atomic replace; on failure the original destination is left intact.
-    if let Err(e) = replace_file(&tmp_path, dest_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::new(
-            ErrorCode::FileError,
-            format!(
-                "Could not replace {} (original left untouched): {e}",
-                dest_path.display()
-            ),
-        ));
-    }
-
-    Ok(())
+    files::commit(&tmp_path, dest_path)
 }
 
 fn write_zef_file(
@@ -1478,7 +1392,7 @@ fn write_zef_file(
     let zerr = |what: &str, e: &dyn std::fmt::Display| {
         Error::new(ErrorCode::FileError, format!("ZEF {what} error: {e}"))
     };
-    let file = std::fs::File::create(tmp_path).map_err(|e| {
+    let file = files::create_new(tmp_path).map_err(|e| {
         Error::new(
             ErrorCode::FileError,
             format!("Could not create {}: {e}", tmp_path.display()),

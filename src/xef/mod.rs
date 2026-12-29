@@ -14,6 +14,7 @@ pub mod screen;
 pub mod st_lint;
 pub mod st_scope;
 pub mod validate;
+pub mod xml;
 pub mod xref;
 pub mod xsd;
 

@@ -1,9 +1,9 @@
 //! Official Control Expert XSD schema validator using the `.xsd` files shipped in `<install_dir>\SrcXmlSchema\`.
 
+use super::xml::normalize_prolog_to_utf8;
 use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::path::Path;
 
 /// Default subprocess timeout (in seconds) for PowerShell/.NET XSD validation.
@@ -203,79 +203,6 @@ fn skip_doctype(s: &str) -> Result<&str> {
         ErrorCode::InvalidXef,
         "XML parse error: unterminated DOCTYPE declaration",
     ))
-}
-
-/// Ensures an extracted UTF-8 XML string does not declare a non-UTF-8 encoding
-/// (`UTF-16*`, `windows-1252`, `ISO-8859-1`, etc.) in its XML prolog before writing
-/// it to a temporary UTF-8 file for `.NET XmlReader`.
-pub fn normalize_utf8_prolog(xml: &str) -> Cow<'_, str> {
-    let stripped = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-    let lead_ws = stripped.len() - stripped.trim_start().len();
-    let trimmed = &stripped[lead_ws..];
-
-    if !trimmed.starts_with("<?xml")
-        || !trimmed
-            .as_bytes()
-            .get(5)
-            .is_some_and(u8::is_ascii_whitespace)
-    {
-        return Cow::Borrowed(stripped);
-    }
-    let Some(decl_end) = trimmed.find("?>") else {
-        return Cow::Borrowed(stripped);
-    };
-    if decl_end > 256 {
-        return Cow::Borrowed(stripped);
-    }
-    let decl = &trimmed[..decl_end];
-
-    // Find the `encoding` pseudo-attribute on a whitespace boundary.
-    let mut search_from = 5;
-    let enc_pos = loop {
-        let Some(rel) = decl[search_from..].find("encoding") else {
-            return Cow::Borrowed(stripped);
-        };
-        let pos = search_from + rel;
-        let prev_ok = decl.as_bytes()[pos - 1].is_ascii_whitespace();
-        let next_idx = pos + "encoding".len();
-        let next_ok = decl
-            .as_bytes()
-            .get(next_idx)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'=');
-        if prev_ok && next_ok {
-            break pos;
-        }
-        search_from = next_idx;
-    };
-
-    let after = &decl[enc_pos + "encoding".len()..];
-    let after_trim = after.trim_start();
-    let Some(after_eq) = after_trim.strip_prefix('=') else {
-        return Cow::Borrowed(stripped);
-    };
-    let after_eq_trim = after_eq.trim_start();
-    let Some(quote) = after_eq_trim
-        .chars()
-        .next()
-        .filter(|&c| c == '"' || c == '\'')
-    else {
-        return Cow::Borrowed(stripped);
-    };
-    let value_rest = &after_eq_trim[1..];
-    let Some(value_len) = value_rest.find(quote) else {
-        return Cow::Borrowed(stripped);
-    };
-    let value = &value_rest[..value_len];
-    if value.eq_ignore_ascii_case("utf-8") {
-        return Cow::Borrowed(stripped);
-    }
-
-    let value_start = value_rest.as_ptr() as usize - stripped.as_ptr() as usize;
-    let mut out = String::with_capacity(stripped.len() + 8);
-    out.push_str(&stripped[..value_start]);
-    out.push_str("UTF-8");
-    out.push_str(&stripped[value_start + value_len..]);
-    Cow::Owned(out)
 }
 
 #[cfg(windows)]
@@ -539,7 +466,7 @@ fn validate_against_xsd_windows(
         let seq = XSD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path =
             std::env::temp_dir().join(format!("ce_xsd_{}_{seq}_{nanos}.xef", std::process::id()));
-        let normalized = normalize_utf8_prolog(&loaded.xml);
+        let normalized = normalize_prolog_to_utf8(&loaded.xml);
         std::fs::write(&tmp_path, normalized.as_bytes()).map_err(|e| {
             Error::new(
                 ErrorCode::FileError,
@@ -652,25 +579,25 @@ mod tests {
     }
 
     #[test]
-    fn normalize_utf8_prolog_rewrites_any_non_utf8_encoding() {
+    fn prolog_rewrites_any_non_utf8_encoding() {
         let utf16 = r#"<?xml version="1.0" encoding="UTF-16"?><FEFExchangeFile/>"#;
         assert_eq!(
-            normalize_utf8_prolog(utf16).as_ref(),
+            normalize_prolog_to_utf8(utf16).as_ref(),
             r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#
         );
         let win1252 =
             r#"<?xml version="1.0" encoding="windows-1252" standalone="yes"?><FEFExchangeFile/>"#;
         assert_eq!(
-            normalize_utf8_prolog(win1252).as_ref(),
+            normalize_prolog_to_utf8(win1252).as_ref(),
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><FEFExchangeFile/>"#
         );
         let iso = "<?xml version='1.0' encoding = 'ISO-8859-1'?><FEFExchangeFile/>";
         assert_eq!(
-            normalize_utf8_prolog(iso).as_ref(),
+            normalize_prolog_to_utf8(iso).as_ref(),
             "<?xml version='1.0' encoding = 'UTF-8'?><FEFExchangeFile/>"
         );
         let utf8 = r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#;
-        assert_eq!(normalize_utf8_prolog(utf8).as_ref(), utf8);
+        assert_eq!(normalize_prolog_to_utf8(utf8).as_ref(), utf8);
     }
 
     #[cfg(windows)]

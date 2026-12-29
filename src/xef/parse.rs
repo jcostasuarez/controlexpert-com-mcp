@@ -255,52 +255,6 @@ pub fn decode_xml_bytes(bytes: &[u8]) -> Result<String> {
     }
 }
 
-/// Rewrites a non-UTF-8 `encoding="..."` pseudo-attribute of the XML declaration to `UTF-8`,
-/// so text that has been decoded to a Rust `String` can be written back as UTF-8 bytes.
-pub fn normalize_xml_prolog_to_utf8(xml: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-    let body = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-    let lead_ws = body.len() - body.trim_start().len();
-    let trimmed = &body[lead_ws..];
-    if !trimmed.starts_with("<?xml") {
-        return Cow::Borrowed(body);
-    }
-    let Some(decl_len) = trimmed.find("?>") else {
-        return Cow::Borrowed(body);
-    };
-    let decl = &trimmed[..decl_len];
-    let Some(enc_pos) = decl.find("encoding") else {
-        return Cow::Borrowed(body);
-    };
-    let after = &decl[enc_pos + "encoding".len()..];
-    let after_trim = after.trim_start();
-    let Some(after_eq) = after_trim.strip_prefix('=') else {
-        return Cow::Borrowed(body);
-    };
-    let after_eq_trim = after_eq.trim_start();
-    let Some(quote) = after_eq_trim
-        .chars()
-        .next()
-        .filter(|c| *c == '"' || *c == '\'')
-    else {
-        return Cow::Borrowed(body);
-    };
-    let value_rest = &after_eq_trim[1..];
-    let Some(value_len) = value_rest.find(quote) else {
-        return Cow::Borrowed(body);
-    };
-    let value = &value_rest[..value_len];
-    if value.eq_ignore_ascii_case("utf-8") {
-        return Cow::Borrowed(body);
-    }
-    // Absolute offset of the value inside `body`.
-    let value_start = value_rest.as_ptr() as usize - body.as_ptr() as usize;
-    let mut out = String::with_capacity(body.len());
-    out.push_str(&body[..value_start]);
-    out.push_str("UTF-8");
-    out.push_str(&body[value_start + value_len..]);
-    Cow::Owned(out)
-}
 pub fn parse_file(path: &Path) -> Result<ProjectDoc> {
     let loaded = load_xml_from_path(path)?;
     let mut doc = parse_xml(&loaded.xml)?;

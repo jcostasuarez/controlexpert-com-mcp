@@ -12,8 +12,9 @@ use controlexpert_com_mcp::xef::{
         render_screen_svg, try_render_screen_svg, validate_canvas_bounds,
     },
     render_png::svg_to_png_bytes,
+    xml::normalize_prolog_to_utf8,
     xref::build_cross_references,
-    xsd::{extract_root_tag, normalize_utf8_prolog, validate_against_xsd},
+    xsd::{extract_root_tag, validate_against_xsd},
 };
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -457,17 +458,17 @@ fn xsd_normalize_utf8_prolog_handles_all_non_utf8_encodings() {
     ];
 
     for (input, expected) in cases {
-        let out = normalize_utf8_prolog(input);
+        let out = normalize_prolog_to_utf8(input);
         assert_eq!(out.as_ref(), expected, "failed normalizing: {input}");
     }
 
     // Already UTF-8 should stay borrowed (zero-copy).
     let utf8 = r#"<?xml version="1.0" encoding="utf-8"?><FEFExchangeFile/>"#;
-    assert!(matches!(normalize_utf8_prolog(utf8), Cow::Borrowed(_)));
+    assert!(matches!(normalize_prolog_to_utf8(utf8), Cow::Borrowed(_)));
 
     // Processing instruction `<?xml-stylesheet ...?>` must not be confused with `<?xml ...?>`.
     let stylesheet = r#"<?xml-stylesheet type="text/xsl" encoding="latin1"?><FEFExchangeFile/>"#;
-    assert_eq!(normalize_utf8_prolog(stylesheet).as_ref(), stylesheet);
+    assert_eq!(normalize_prolog_to_utf8(stylesheet).as_ref(), stylesheet);
 }
 
 #[test]

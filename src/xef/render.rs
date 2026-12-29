@@ -1,7 +1,7 @@
 //! Pure-Rust SVG 1.1 renderer and layout checker for Control Expert `<IOScreen>` operator screens.
 
-use super::edit::{xml_escape_attr, xml_escape_text};
 use super::model::ScreenDef;
+use super::xml::{xml_escape_attr, xml_escape_text};
 use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -6,15 +6,14 @@ use crate::{
     error::Error,
     server::Server,
     server_params::{
-        XefCrossRefParams, XefDiffParams, XefFilterParams, XefPathParam, XefRenamePreviewParams,
-        XefSectionReadParams, XefSectionsParams, XefStLintParams, XefValidateParams,
-        XefVariableLookupParams, XefVariablesParams, XefXsdValidateParams,
+        XefDiffParams, XefFilterParams, XefPathParam, XefRenamePreviewParams, XefSectionReadParams,
+        XefStLintParams, XefValidateParams, XefVariableLookupParams, XefXsdValidateParams,
     },
     tools::{load_xef_from_cache, parse_limit, run_blocking_with_ctx},
     xef::{
         self,
         diff::diff_projects,
-        query,
+        query::{self, XefCrossRefParams, XefSectionsParams, XefVariablesParams},
         validate::{ValidateOptions, diff_validations, validate_project},
         xref::{rename_preview, unused_audit},
         xsd::validate_against_xsd,

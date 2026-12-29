@@ -3,17 +3,92 @@
 
 use crate::{
     error::{Error, ErrorCode, Result},
-    server_params::{XefCrossRefParams, XefSectionsParams, XefVariablesParams},
+    page::PageMeta,
     suggest::{format_suggestions, suggest_similar},
-    tools::PageMeta,
     xef::{
         ProjectDoc,
         st_scope::{StScope, st_units},
         validate::ValidationReport,
     },
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct XefVariablesParams {
+    /// Absolute path to a .XEF, .ZEF, .XSY, or .XVM file.
+    #[serde(alias = "file_path", alias = "file")]
+    pub path: String,
+    /// Case-insensitive substring filter on variable name, comment, or address.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Case-insensitive filter on data type (e.g. `BOOL`, `INT`, `REAL`, or a DDT name).
+    #[serde(default, alias = "data_type")]
+    pub type_name: Option<String>,
+    /// Case-insensitive prefix/substring filter on topological address (e.g. `%MW`, `%I0.1`).
+    #[serde(default)]
+    pub address: Option<String>,
+    /// If true, only return variables with a topological address; if false, only unlocated variables.
+    #[serde(default)]
+    pub has_address: Option<bool>,
+    /// Filter by constant flag (`IsConstant=-1`).
+    #[serde(default)]
+    pub is_constant: Option<bool>,
+    /// Pagination offset (default: 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum items returned (1..=500, default: 100).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct XefSectionsParams {
+    #[serde(alias = "file_path", alias = "file")]
+    pub path: String,
+    /// Filter by task name (e.g. `MAST`, `FAST`, `AUX0`, `SAFE`).
+    #[serde(default)]
+    pub task: Option<String>,
+    /// Filter by language (`ST`, `IL`, `FBD`, `LD`, `SFC`, `LL984`).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Case-insensitive filter on section name or comment.
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum sections returned (1..=500, default: 100).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct XefCrossRefParams {
+    #[serde(alias = "file_path", alias = "file")]
+    pub path: String,
+    /// Optional case-insensitive filter on variable name.
+    #[serde(default)]
+    pub variable: Option<String>,
+    /// Return only unused variables list (omits full reference sites).
+    #[serde(default)]
+    pub only_unused: bool,
+    /// Return only broken references list.
+    #[serde(default)]
+    pub only_broken: bool,
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum reference entries (1..=500, default: 100).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<usize>,
+}
 
 pub fn query_variables(
     doc: &ProjectDoc,

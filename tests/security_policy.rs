@@ -1,13 +1,14 @@
+use controlexpert_com_mcp::files::write_file_checked;
+use controlexpert_com_mcp::xef::query::{XefSectionsParams, XefVariablesParams};
 use controlexpert_com_mcp::{
     catalog::Catalog,
     config::{
         Config, ENV_ALLOW_ROOTS, ENV_PROTECT, ENV_READ_ONLY, NormalizedPath, PathPolicy,
-        ToolProfile, USAGE, is_path_like_param, write_file_checked, write_path_parameters,
+        ToolProfile, USAGE, is_path_like_param, write_path_parameters,
     },
     error::{Error, ErrorCode},
     project_ops::{self, ProjectExportXefParams, ProjectSaveParams},
     server::{READ_ONLY_HIDDEN_TOOLS, Server},
-    server_params::{XefSectionsParams, XefVariablesParams},
     versions::Profile,
     xef::{parse::parse_xml, query},
 };
@@ -732,4 +733,29 @@ fn xef_query_and_typed_error_hints_work_without_mcp() {
         let serialized: Value = serde_json::to_value(&e).unwrap();
         assert_eq!(serialized["code"], code);
     }
+}
+
+/// Every writer goes through `files`, which leaves the destination alone when it fails and never
+/// leaves its temporary file behind.
+#[test]
+fn replacing_a_file_is_all_or_nothing() {
+    let dir = std::env::temp_dir().join(format!("ce-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("señales ñ.csv");
+    write_file_checked(&target, b"one", false, None).unwrap();
+    write_file_checked(&target, b"two", true, None).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"two");
+    // A folder in the way cannot be replaced by a file.
+    let folder = dir.join("folder");
+    std::fs::create_dir_all(folder.join("inside")).unwrap();
+    let err = write_file_checked(&folder, b"x", true, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::FileError);
+    assert!(folder.join("inside").is_dir());
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().contains("ce_tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

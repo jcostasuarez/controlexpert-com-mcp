@@ -5,6 +5,8 @@ pub mod cli;
 pub mod com_scope;
 pub mod config;
 pub mod error;
+pub mod files;
+pub mod page;
 pub mod policy;
 pub mod project_ops;
 pub mod prompts;

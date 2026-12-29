@@ -49,41 +49,6 @@ pub const MIN_MAX_RESPONSE_BYTES: usize = 512;
 /// pointing to `structuredContent` instead of duplicating the full JSON payload.
 pub const INLINE_TEXT_JSON_THRESHOLD: usize = 4 * 1024;
 
-/// Shared uniform pagination metadata across list-returning MCP tools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct PageMeta {
-    pub total: usize,
-    pub offset: usize,
-    pub limit: usize,
-    pub returned: usize,
-    pub truncated: bool,
-    pub next_offset: Option<usize>,
-}
-
-impl PageMeta {
-    pub fn new(total: usize, offset: usize, limit: usize, returned: usize) -> Self {
-        let truncated = offset.saturating_add(returned) < total;
-        let next_offset = truncated.then_some(offset.saturating_add(returned));
-        Self {
-            total,
-            offset,
-            limit,
-            returned,
-            truncated,
-            next_offset,
-        }
-    }
-
-    pub fn insert_into(self, map: &mut serde_json::Map<String, Value>) {
-        map.insert("total".into(), json!(self.total));
-        map.insert("offset".into(), json!(self.offset));
-        map.insert("limit".into(), json!(self.limit));
-        map.insert("returned".into(), json!(self.returned));
-        map.insert("truncated".into(), json!(self.truncated));
-        map.insert("next_offset".into(), json!(self.next_offset));
-    }
-}
-
 pub fn parse_max_response_bytes(raw: Option<&str>) -> usize {
     raw.and_then(|s| s.trim().parse::<usize>().ok())
         .map(|n| n.max(MIN_MAX_RESPONSE_BYTES))

@@ -1,3 +1,4 @@
+use controlexpert_com_mcp::xef::query::{XefCrossRefParams, XefSectionsParams, XefVariablesParams};
 use controlexpert_com_mcp::{
     catalog::{Catalog, SearchOptions},
     config::{Config, ToolProfile},
@@ -5,7 +6,6 @@ use controlexpert_com_mcp::{
     policy::ExecutionPolicy,
     prompts, resources,
     server::{RMCP_SDK_VERSION, Server},
-    server_params::{XefCrossRefParams, XefSectionsParams, XefVariablesParams},
     suggest::suggest_similar,
     tools::{
         DEFAULT_MAX_RESPONSE_BYTES, INLINE_TEXT_JSON_THRESHOLD, MIN_MAX_RESPONSE_BYTES,
