@@ -1,9 +1,10 @@
 //! Official Control Expert XSD schema validator using the `.xsd` files shipped in `<install_dir>\SrcXmlSchema\`.
 
-use crate::error::{Error, Result};
+#[cfg(windows)]
+use super::xml::normalize_prolog_to_utf8;
+use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::path::Path;
 
 /// Default subprocess timeout (in seconds) for PowerShell/.NET XSD validation.
@@ -92,14 +93,14 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         rest = rest.trim_start();
         if rest.is_empty() {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 "XML parse error: unexpected end of document before root element",
             ));
         }
         if let Some(after) = rest.strip_prefix("<!--") {
             let Some(end) = after.find("-->") else {
                 return Err(Error::new(
-                    "invalid_xef",
+                    ErrorCode::InvalidXef,
                     "XML parse error: unterminated XML comment before root element",
                 ));
             };
@@ -109,7 +110,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         if let Some(after) = rest.strip_prefix("<?") {
             let Some(end) = after.find("?>") else {
                 return Err(Error::new(
-                    "invalid_xef",
+                    ErrorCode::InvalidXef,
                     "XML parse error: unterminated processing instruction before root element",
                 ));
             };
@@ -123,7 +124,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         }
         let Some(after_lt) = rest.strip_prefix('<') else {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 "XML parse error: expected `<` at start of root element",
             ));
         };
@@ -133,7 +134,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
             || after_lt.starts_with('?')
         {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 "XML parse error: unexpected markup before root element",
             ));
         }
@@ -144,7 +145,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         let raw_name = &after_lt[..name_end];
         if raw_name.is_empty() {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 "XML parse error: empty root element tag name",
             ));
         }
@@ -156,7 +157,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         let valid_rest = chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
         if !valid_start || !valid_rest {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 format!("XML parse error: invalid root element tag `{raw_name}`"),
             ));
         }
@@ -182,7 +183,7 @@ fn skip_doctype(s: &str) -> Result<&str> {
         if bracket_depth > 0 && bytes[i..].starts_with(b"<!--") {
             let Some(rel) = s[i + 4..].find("-->") else {
                 return Err(Error::new(
-                    "invalid_xef",
+                    ErrorCode::InvalidXef,
                     "XML parse error: unterminated comment inside DOCTYPE",
                 ));
             };
@@ -200,82 +201,9 @@ fn skip_doctype(s: &str) -> Result<&str> {
     }
 
     Err(Error::new(
-        "invalid_xef",
+        ErrorCode::InvalidXef,
         "XML parse error: unterminated DOCTYPE declaration",
     ))
-}
-
-/// Ensures an extracted UTF-8 XML string does not declare a non-UTF-8 encoding
-/// (`UTF-16*`, `windows-1252`, `ISO-8859-1`, etc.) in its XML prolog before writing
-/// it to a temporary UTF-8 file for `.NET XmlReader`.
-pub fn normalize_utf8_prolog(xml: &str) -> Cow<'_, str> {
-    let stripped = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-    let lead_ws = stripped.len() - stripped.trim_start().len();
-    let trimmed = &stripped[lead_ws..];
-
-    if !trimmed.starts_with("<?xml")
-        || !trimmed
-            .as_bytes()
-            .get(5)
-            .is_some_and(u8::is_ascii_whitespace)
-    {
-        return Cow::Borrowed(stripped);
-    }
-    let Some(decl_end) = trimmed.find("?>") else {
-        return Cow::Borrowed(stripped);
-    };
-    if decl_end > 256 {
-        return Cow::Borrowed(stripped);
-    }
-    let decl = &trimmed[..decl_end];
-
-    // Find the `encoding` pseudo-attribute on a whitespace boundary.
-    let mut search_from = 5;
-    let enc_pos = loop {
-        let Some(rel) = decl[search_from..].find("encoding") else {
-            return Cow::Borrowed(stripped);
-        };
-        let pos = search_from + rel;
-        let prev_ok = decl.as_bytes()[pos - 1].is_ascii_whitespace();
-        let next_idx = pos + "encoding".len();
-        let next_ok = decl
-            .as_bytes()
-            .get(next_idx)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'=');
-        if prev_ok && next_ok {
-            break pos;
-        }
-        search_from = next_idx;
-    };
-
-    let after = &decl[enc_pos + "encoding".len()..];
-    let after_trim = after.trim_start();
-    let Some(after_eq) = after_trim.strip_prefix('=') else {
-        return Cow::Borrowed(stripped);
-    };
-    let after_eq_trim = after_eq.trim_start();
-    let Some(quote) = after_eq_trim
-        .chars()
-        .next()
-        .filter(|&c| c == '"' || c == '\'')
-    else {
-        return Cow::Borrowed(stripped);
-    };
-    let value_rest = &after_eq_trim[1..];
-    let Some(value_len) = value_rest.find(quote) else {
-        return Cow::Borrowed(stripped);
-    };
-    let value = &value_rest[..value_len];
-    if value.eq_ignore_ascii_case("utf-8") {
-        return Cow::Borrowed(stripped);
-    }
-
-    let value_start = value_rest.as_ptr() as usize - stripped.as_ptr() as usize;
-    let mut out = String::with_capacity(stripped.len() + 8);
-    out.push_str(&stripped[..value_start]);
-    out.push_str("UTF-8");
-    out.push_str(&stripped[value_start + value_len..]);
-    Cow::Owned(out)
 }
 
 #[cfg(windows)]
@@ -358,13 +286,13 @@ fn parse_ps_validation_output(stdout: &str) -> Result<Vec<XsdIssue>> {
     let trimmed = stdout.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(Error::new(
-            "xsd_validation_failed",
+            ErrorCode::XsdValidationFailed,
             "PowerShell XSD validator produced empty output",
         ));
     }
     let parsed: PsValidationOutput = serde_json::from_str(trimmed).map_err(|e| {
         Error::new(
-            "xsd_validation_failed",
+            ErrorCode::XsdValidationFailed,
             format!("Failed to parse PowerShell XSD validator JSON output: {e}"),
         )
     })?;
@@ -427,7 +355,7 @@ fn run_command_with_timeout(
         .spawn()
         .map_err(|e| {
             Error::new(
-                "xsd_validation_failed",
+                ErrorCode::XsdValidationFailed,
                 format!("Failed to launch PowerShell for XSD validation: {e}"),
             )
         })?;
@@ -461,7 +389,7 @@ fn run_command_with_timeout(
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
                     return Err(Error::new(
-                        "xsd_timeout",
+                        ErrorCode::XsdTimeout,
                         format!(
                             "PowerShell XSD validation timed out after {}s (override via {XSD_TIMEOUT_ENV})",
                             timeout.as_secs()
@@ -476,7 +404,7 @@ fn run_command_with_timeout(
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
                 return Err(Error::new(
-                    "xsd_validation_failed",
+                    ErrorCode::XsdValidationFailed,
                     format!("Failed waiting for PowerShell XSD validator: {e}"),
                 ));
             }
@@ -507,7 +435,7 @@ fn validate_against_xsd_windows(
 
     let schema_name = schema_for_root_tag(&root_tag).ok_or_else(|| {
         Error::new(
-            "schema_not_found",
+            ErrorCode::SchemaNotFound,
             format!("No official Control Expert XSD schema mapping for root tag `<{root_tag}>`"),
         )
         .with_hint(
@@ -518,7 +446,7 @@ fn validate_against_xsd_windows(
     let schema_path = schema_dir.join(schema_name);
     if !schema_path.is_file() {
         return Err(Error::new(
-            "schema_not_found",
+            ErrorCode::SchemaNotFound,
             format!(
                 "Official XSD schema `{schema_name}` not found at {}",
                 schema_path.display()
@@ -539,10 +467,10 @@ fn validate_against_xsd_windows(
         let seq = XSD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path =
             std::env::temp_dir().join(format!("ce_xsd_{}_{seq}_{nanos}.xef", std::process::id()));
-        let normalized = normalize_utf8_prolog(&loaded.xml);
+        let normalized = normalize_prolog_to_utf8(&loaded.xml);
         std::fs::write(&tmp_path, normalized.as_bytes()).map_err(|e| {
             Error::new(
-                "file_error",
+                ErrorCode::FileError,
                 format!(
                     "Failed to write temporary extracted XML to {}: {e}",
                     tmp_path.display()
@@ -575,7 +503,7 @@ fn validate_against_xsd_windows(
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         return Err(Error::new(
-            "xsd_validation_failed",
+            ErrorCode::XsdValidationFailed,
             format!("PowerShell XSD validation failed: {detail}"),
         ));
     }
@@ -649,28 +577,6 @@ mod tests {
         assert_eq!(populated[1].severity, "warning");
         assert_eq!(populated[1].line, None);
         assert_eq!(populated[1].column, None);
-    }
-
-    #[test]
-    fn normalize_utf8_prolog_rewrites_any_non_utf8_encoding() {
-        let utf16 = r#"<?xml version="1.0" encoding="UTF-16"?><FEFExchangeFile/>"#;
-        assert_eq!(
-            normalize_utf8_prolog(utf16).as_ref(),
-            r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#
-        );
-        let win1252 =
-            r#"<?xml version="1.0" encoding="windows-1252" standalone="yes"?><FEFExchangeFile/>"#;
-        assert_eq!(
-            normalize_utf8_prolog(win1252).as_ref(),
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><FEFExchangeFile/>"#
-        );
-        let iso = "<?xml version='1.0' encoding = 'ISO-8859-1'?><FEFExchangeFile/>";
-        assert_eq!(
-            normalize_utf8_prolog(iso).as_ref(),
-            "<?xml version='1.0' encoding = 'UTF-8'?><FEFExchangeFile/>"
-        );
-        let utf8 = r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#;
-        assert_eq!(normalize_utf8_prolog(utf8).as_ref(), utf8);
     }
 
     #[cfg(windows)]

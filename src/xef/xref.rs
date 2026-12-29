@@ -1,22 +1,26 @@
 //! Project-wide cross-reference engine, unused audit, and rename impact preview for Control Expert exchange files.
 
 use super::model::{ProjectDoc, SectionBody};
-use super::st_lint::{extract_il_uses, extract_st_uses, is_builtin_func, is_valid_iec_identifier};
+use super::references::{Place, Syntax, Use, uses_in_body, uses_in_project};
+use super::st_lint::{
+    extract_il_uses, extract_st_uses, is_builtin_func, is_valid_iec_identifier, length_note,
+};
+use super::st_scope::collect_sfc_steps;
 use crate::suggest::suggest_similar;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ReferenceSite {
-    /// `section`, `dfb`, `anim_table`, `screen`, `task`
+    /// `section`, `dfb`, `anim_table`, `screen`, `task`, `variable`, `hardware`
     pub container_kind: String,
     pub container: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// `read`, `write`, `call`, `anim_table`, `screen_anim`, `screen_pilot`
+    /// `read`, `write`, `call`, `anim_table`, `screen_anim`, `screen_pilot`, `alias`, `device_ddt`
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
@@ -199,84 +203,20 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
         }
     }
 
-    // 3. Animation tables
-    for tbl in &doc.animation_tables {
-        for elem in &tbl.elements {
-            for u in extract_st_uses(&elem.name) {
-                record(
-                    &u.root,
-                    ReferenceSite {
-                        container_kind: "anim_table".into(),
-                        container: tbl.name.clone(),
-                        task: None,
-                        language: None,
-                        role: "anim_table".into(),
-                        line: None,
-                        detail: elem
-                            .display_base
-                            .clone()
-                            .or_else(|| (u.full != u.root).then_some(u.full)),
-                    },
-                    u.is_call,
-                    None,
-                );
-            }
-        }
-    }
-
-    // 4. Operator screens
-    for scr in &doc.screens {
-        for obj in &scr.objects {
-            for link in &obj.links {
-                let is_pilot = link.role == "varPilot";
-                for (use_idx, u) in extract_st_uses(&link.name).into_iter().enumerate() {
-                    let role = if is_pilot && use_idx == 0 {
-                        "screen_pilot"
-                    } else {
-                        "screen_anim"
-                    };
-                    record(
-                        &u.root,
-                        ReferenceSite {
-                            container_kind: "screen".into(),
-                            container: scr.name.clone(),
-                            task: None,
-                            language: None,
-                            role: role.into(),
-                            line: None,
-                            detail: Some(format!("object#{} ({})", obj.index, obj.kind)),
-                        },
-                        u.is_call,
-                        None,
-                    );
-                }
-            }
-        }
-    }
-
-    // 5. Task section activation conditions
-    for task in &doc.tasks {
-        for sref in &task.sections {
-            if let Some(cond) = &sref.activation_condition
-                && !cond.trim().is_empty()
-            {
-                for u in extract_st_uses(cond) {
-                    record(
-                        &u.root,
-                        ReferenceSite {
-                            container_kind: "task".into(),
-                            container: format!("{}/{}", task.name, sref.name),
-                            task: Some(task.name.clone()),
-                            language: None,
-                            role: if u.is_call { "call" } else { "read" }.into(),
-                            line: None,
-                            detail: Some(format!("activationCondition: {cond}")),
-                        },
-                        u.is_call,
-                        None,
-                    );
-                }
-            }
+    // 3. Everything outside the sections: tables, screens and task conditions.
+    for &place in Place::ALL.iter().filter(|p| !p.is_structural()) {
+        for (holder, text) in uses_in_project(place, doc) {
+            record_use(
+                &text,
+                &ReferenceSite {
+                    container_kind: holder.kind.into(),
+                    container: holder.name,
+                    task: holder.task,
+                    ..Default::default()
+                },
+                None,
+                &mut record,
+            );
         }
     }
 
@@ -314,19 +254,43 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
     }
 }
 
-fn collect_sfc_steps(body: &SectionBody, out: &mut HashSet<String>) {
-    for step in &body.sfc_steps {
-        out.insert(step.to_ascii_uppercase());
-    }
-    for part in &body.sfc_parts {
-        collect_sfc_steps(&part.body, out);
+/// Records every variable named by one use, at the place described by `site`.
+fn record_use<F>(text: &Use, site: &ReferenceSite, locals: Option<&HashSet<String>>, record: &mut F)
+where
+    F: FnMut(&str, ReferenceSite, bool, Option<&HashSet<String>>),
+{
+    let found = match text.syntax {
+        Syntax::Il => extract_il_uses(text.text),
+        Syntax::St | Syntax::Name { .. } => extract_st_uses(text.text),
+    };
+    for (i, u) in found.into_iter().enumerate() {
+        let (role, line) = match text.syntax {
+            Syntax::Name { first, rest } => (if i == 0 { first } else { rest }, None),
+            _ => (if u.is_write { "write" } else { "read" }, Some(u.line)),
+        };
+        let role = if u.is_call { "call" } else { role };
+        let detail = text
+            .detail
+            .clone()
+            .or_else(|| (u.full != u.root).then_some(u.full));
+        record(
+            &u.root,
+            ReferenceSite {
+                role: role.into(),
+                line,
+                detail,
+                ..site.clone()
+            },
+            role == "call",
+            locals,
+        );
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn scan_section_body<F>(
     body: &SectionBody,
-    fallback_text: Option<&str>,
+    source: Option<&str>,
     container_kind: &str,
     container: &str,
     task: Option<&str>,
@@ -336,157 +300,16 @@ fn scan_section_body<F>(
 ) where
     F: FnMut(&str, ReferenceSite, bool, Option<&HashSet<String>>),
 {
-    if let Some(text) = body.text.as_deref().or(fallback_text) {
-        let uses = if language.eq_ignore_ascii_case("IL") {
-            extract_il_uses(text)
-        } else {
-            extract_st_uses(text)
-        };
-        for u in uses {
-            let role = if u.is_call {
-                "call"
-            } else if u.is_write {
-                "write"
-            } else {
-                "read"
-            };
-            record(
-                &u.root,
-                ReferenceSite {
-                    container_kind: container_kind.into(),
-                    container: container.into(),
-                    task: task.map(str::to_owned),
-                    language: Some(language.into()),
-                    role: role.into(),
-                    line: Some(u.line),
-                    detail: (u.full != u.root).then_some(u.full),
-                },
-                u.is_call,
-                locals,
-            );
-        }
-    }
-
-    for blk in &body.fbd_blocks {
-        if let Some(inst) = &blk.instance_name {
-            for (use_idx, u) in extract_st_uses(inst).into_iter().enumerate() {
-                let is_inst = use_idx == 0;
-                record(
-                    &u.root,
-                    ReferenceSite {
-                        container_kind: container_kind.into(),
-                        container: container.into(),
-                        task: task.map(str::to_owned),
-                        language: Some(language.into()),
-                        role: if is_inst { "call" } else { "read" }.into(),
-                        line: None,
-                        detail: Some(format!("FFB {}", blk.type_name)),
-                    },
-                    is_inst || u.is_call,
-                    locals,
-                );
-            }
-        }
-        for pin in &blk.inputs {
-            if let Some(eff) = &pin.effective {
-                for u in extract_st_uses(eff) {
-                    record(
-                        &u.root,
-                        ReferenceSite {
-                            container_kind: container_kind.into(),
-                            container: container.into(),
-                            task: task.map(str::to_owned),
-                            language: Some(language.into()),
-                            role: if u.is_call { "call" } else { "read" }.into(),
-                            line: None,
-                            detail: Some(format!("{}.{}", blk.type_name, pin.formal)),
-                        },
-                        u.is_call,
-                        locals,
-                    );
-                }
-            }
-        }
-        for pin in &blk.outputs {
-            if let Some(eff) = &pin.effective {
-                for (use_idx, u) in extract_st_uses(eff).into_iter().enumerate() {
-                    let role = if u.is_call {
-                        "call"
-                    } else if use_idx == 0 || u.is_write {
-                        "write"
-                    } else {
-                        "read"
-                    };
-                    record(
-                        &u.root,
-                        ReferenceSite {
-                            container_kind: container_kind.into(),
-                            container: container.into(),
-                            task: task.map(str::to_owned),
-                            language: Some(language.into()),
-                            role: role.into(),
-                            line: None,
-                            detail: Some(format!("{}.{}", blk.type_name, pin.formal)),
-                        },
-                        u.is_call,
-                        locals,
-                    );
-                }
-            }
-        }
-    }
-
-    for ld in &body.ld_elements {
-        if let Some(var) = &ld.variable {
-            let is_coil = ld.kind == "coil";
-            for (use_idx, u) in extract_st_uses(var).into_iter().enumerate() {
-                let role = if u.is_call {
-                    "call"
-                } else if (is_coil && use_idx == 0) || u.is_write {
-                    "write"
-                } else {
-                    "read"
-                };
-                record(
-                    &u.root,
-                    ReferenceSite {
-                        container_kind: container_kind.into(),
-                        container: container.into(),
-                        task: task.map(str::to_owned),
-                        language: Some(language.into()),
-                        role: role.into(),
-                        line: None,
-                        detail: Some(ld.subkind.clone()),
-                    },
-                    u.is_call,
-                    locals,
-                );
-            }
-        }
-        if let Some(expr) = &ld.expression {
-            for u in extract_st_uses(expr) {
-                record(
-                    &u.root,
-                    ReferenceSite {
-                        container_kind: container_kind.into(),
-                        container: container.into(),
-                        task: task.map(str::to_owned),
-                        language: Some(language.into()),
-                        role: if u.is_call {
-                            "call"
-                        } else if u.is_write {
-                            "write"
-                        } else {
-                            "read"
-                        }
-                        .into(),
-                        line: Some(u.line),
-                        detail: Some(ld.kind.clone()),
-                    },
-                    u.is_call,
-                    locals,
-                );
-            }
+    let site = ReferenceSite {
+        container_kind: container_kind.into(),
+        container: container.into(),
+        task: task.map(str::to_owned),
+        language: Some(language.into()),
+        ..Default::default()
+    };
+    for &place in Place::ALL {
+        for text in uses_in_body(place, body, source, language) {
+            record_use(&text, &site, locals, record);
         }
     }
 
@@ -613,6 +436,27 @@ pub fn unused_audit(doc: &ProjectDoc) -> UnusedAuditReport {
     }
 }
 
+/// Declarations and modules tied to the variable `name`. They are kept apart
+/// from the cross-references: an alias alone does not make a variable used.
+fn structural_sites(doc: &ProjectDoc, name: &str) -> Vec<ReferenceSite> {
+    let mut sites = Vec::new();
+    for &place in Place::ALL.iter().filter(|p| p.is_structural()) {
+        for (holder, text) in uses_in_project(place, doc) {
+            let site = ReferenceSite {
+                container_kind: holder.kind.into(),
+                container: holder.name,
+                ..Default::default()
+            };
+            record_use(&text, &site, None, &mut |root: &str, site, _, _| {
+                if root.eq_ignore_ascii_case(name) {
+                    sites.push(site);
+                }
+            });
+        }
+    }
+    sites
+}
+
 /// Previews the impact of renaming a variable across the entire project.
 pub fn rename_preview(doc: &ProjectDoc, old_name: &str, new_name: &str) -> RenamePreview {
     let valid_identifier = is_valid_iec_identifier(new_name);
@@ -627,12 +471,13 @@ pub fn rename_preview(doc: &ProjectDoc, old_name: &str, new_name: &str) -> Renam
             .any(|v| v.name.eq_ignore_ascii_case(new_name));
 
     let xref = build_cross_references(doc);
-    let sites = xref
+    let mut sites = xref
         .references
         .into_iter()
         .find(|r| r.variable.eq_ignore_ascii_case(old_name))
         .map(|r| r.sites)
         .unwrap_or_default();
+    sites.extend(structural_sites(doc, old_name));
 
     let mut containers: Vec<String> = sites
         .iter()
@@ -649,7 +494,8 @@ pub fn rename_preview(doc: &ProjectDoc, old_name: &str, new_name: &str) -> Renam
     }
     if !valid_identifier {
         warnings.push(format!(
-            "`{new_name}` is not a valid IEC 61131-3 identifier (or is a reserved keyword)"
+            "`{new_name}` is not a valid IEC 61131-3 identifier (or is a reserved keyword){}",
+            length_note(new_name)
         ));
     }
     if collision {

@@ -3,16 +3,92 @@
 
 use crate::{
     error::{Error, ErrorCode, Result},
-    server_params::{XefCrossRefParams, XefSectionsParams, XefVariablesParams},
+    page::PageMeta,
     suggest::{format_suggestions, suggest_similar},
-    tools::PageMeta,
-    xef::{ProjectDoc, st_lint::lint_st},
+    xef::{
+        ProjectDoc,
+        st_scope::{StScope, st_units},
+        validate::ValidationReport,
+    },
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct XefVariablesParams {
+    /// Absolute path to a .XEF, .ZEF, .XSY, or .XVM file.
+    #[serde(alias = "file_path", alias = "file")]
+    pub path: String,
+    /// Case-insensitive substring filter on variable name, comment, or address.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Case-insensitive filter on data type (e.g. `BOOL`, `INT`, `REAL`, or a DDT name).
+    #[serde(default, alias = "data_type")]
+    pub type_name: Option<String>,
+    /// Case-insensitive prefix/substring filter on topological address (e.g. `%MW`, `%I0.1`).
+    #[serde(default)]
+    pub address: Option<String>,
+    /// If true, only return variables with a topological address; if false, only unlocated variables.
+    #[serde(default)]
+    pub has_address: Option<bool>,
+    /// Filter by constant flag (`IsConstant=-1`).
+    #[serde(default)]
+    pub is_constant: Option<bool>,
+    /// Pagination offset (default: 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum items returned (1..=500, default: 100).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct XefSectionsParams {
+    #[serde(alias = "file_path", alias = "file")]
+    pub path: String,
+    /// Filter by task name (e.g. `MAST`, `FAST`, `AUX0`, `SAFE`).
+    #[serde(default)]
+    pub task: Option<String>,
+    /// Filter by language (`ST`, `IL`, `FBD`, `LD`, `SFC`, `LL984`).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Case-insensitive filter on section name or comment.
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum sections returned (1..=500, default: 100).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct XefCrossRefParams {
+    #[serde(alias = "file_path", alias = "file")]
+    pub path: String,
+    /// Optional case-insensitive filter on variable name.
+    #[serde(default)]
+    pub variable: Option<String>,
+    /// Return only unused variables list (omits full reference sites).
+    #[serde(default)]
+    pub only_unused: bool,
+    /// Return only broken references list.
+    #[serde(default)]
+    pub only_broken: bool,
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum reference entries (1..=500, default: 100).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<usize>,
+}
 
 pub fn query_variables(
     doc: &ProjectDoc,
@@ -265,6 +341,38 @@ pub fn query_sections(doc: &ProjectDoc, p: &XefSectionsParams, limit: usize) -> 
     Value::Object(out)
 }
 
+/// One page of a validation report: errors first, counters of the whole file.
+pub fn validation_page(
+    mut report: ValidationReport,
+    severity: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let rank = |s: &str| ["error", "warning", "info"].iter().position(|x| *x == s);
+    if let Some(wanted) = severity {
+        if rank(wanted).is_none() {
+            return Err(Error::invalid(format!(
+                "severity must be `error`, `warning` or `info`, got `{wanted}`"
+            )));
+        }
+        report.diagnostics.retain(|d| d.severity == wanted);
+    }
+    report.diagnostics.sort_by_key(|d| rank(&d.severity));
+    let total = report.diagnostics.len();
+    report.diagnostics = report
+        .diagnostics
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+    let page = PageMeta::new(total, offset, limit, report.diagnostics.len());
+    let mut body = json!(report);
+    if let Value::Object(map) = &mut body {
+        page.insert_into(map);
+    }
+    Ok(json!({ "report": body }))
+}
+
 pub fn read_section(doc: &ProjectDoc, name: &str) -> Result<Value> {
     let sec = doc
         .sections
@@ -273,7 +381,7 @@ pub fn read_section(doc: &ProjectDoc, name: &str) -> Result<Value> {
         .ok_or_else(|| {
             let names: Vec<&str> = doc.sections.iter().map(|s| s.name.as_str()).collect();
             let sug = format_suggestions(name, names);
-            Error::from_code(
+            Error::new(
                 ErrorCode::SectionNotFound,
                 format!("Section `{name}` not found{sug}"),
             )
@@ -289,36 +397,9 @@ pub fn lint_project_st(
     offset: usize,
     limit: usize,
 ) -> Result<Value> {
-    let (scope_opt, consts_opt) = if let Some(d) = doc {
-        if d.variables.is_empty() {
-            (None, None)
-        } else {
-            let mut scope: HashSet<String> = d
-                .variables
-                .iter()
-                .map(|v| v.name.to_ascii_uppercase())
-                .collect();
-            for dfb in &d.dfbs {
-                scope.insert(dfb.name.to_ascii_uppercase());
-            }
-            for s in &d.sections {
-                scope.insert(s.name.to_ascii_uppercase());
-            }
-            let consts: HashSet<String> = d
-                .variables
-                .iter()
-                .filter(|v| v.is_constant())
-                .map(|v| v.name.to_ascii_uppercase())
-                .collect();
-            (Some(scope), Some(consts))
-        }
-    } else {
-        (None, None)
-    };
-
     if let Some(snippet) = code {
-        let res = lint_st(snippet, scope_opt.as_ref(), consts_opt.as_ref());
-        return Ok(json!({ "mode": "snippet", "result": res }));
+        let scope = doc.map(StScope::of_sections).unwrap_or_default();
+        return Ok(json!({ "mode": "snippet", "result": scope.lint(snippet) }));
     }
 
     let Some(d) = doc else {
@@ -332,84 +413,26 @@ pub fn lint_project_st(
     let mut total_warnings = 0usize;
     let mut reports = Vec::new();
 
-    for sec in &d.sections {
-        if sec.language != "ST" {
-            continue;
-        }
+    for unit in st_units(d) {
         if let Some(want) = section
-            && !sec.name.eq_ignore_ascii_case(want)
+            && !(unit.kind == "section" && unit.owner.eq_ignore_ascii_case(want))
         {
             continue;
         }
-        if let Some(text) = &sec.body.text {
-            checked += 1;
-            let r = lint_st(text, scope_opt.as_ref(), consts_opt.as_ref());
-            total_errors += r.errors;
-            total_warnings += r.warnings;
-            if include_clean || !r.diagnostics.is_empty() {
-                reports.push(json!({
-                    "container": sec.name,
-                    "kind": "section",
-                    "task": sec.task,
-                    "result": r
-                }));
+        checked += 1;
+        let r = unit.lint();
+        total_errors += r.errors;
+        total_warnings += r.warnings;
+        if include_clean || !r.diagnostics.is_empty() {
+            let mut report = json!({
+                "container": unit.container,
+                "kind": unit.kind,
+                "result": r
+            });
+            if unit.kind == "section" {
+                report["task"] = json!(unit.task);
             }
-        }
-    }
-
-    if section.is_none() {
-        let global_consts: HashSet<String> = d
-            .variables
-            .iter()
-            .filter(|v| v.is_constant())
-            .map(|v| v.name.to_ascii_uppercase())
-            .collect();
-        for dfb in &d.dfbs {
-            let mut local_scope: HashSet<String> = d
-                .dfbs
-                .iter()
-                .map(|other| other.name.to_ascii_uppercase())
-                .collect();
-            local_scope.insert(dfb.name.to_ascii_uppercase());
-            let mut local_consts = HashSet::new();
-            for v in dfb
-                .inputs
-                .iter()
-                .chain(&dfb.inouts)
-                .chain(&dfb.outputs)
-                .chain(&dfb.public_vars)
-                .chain(&dfb.private_vars)
-                .chain(&dfb.external_vars)
-            {
-                let upper = v.name.to_ascii_uppercase();
-                local_scope.insert(upper.clone());
-                if v.is_constant() {
-                    local_consts.insert(upper);
-                }
-            }
-            for ext in &dfb.external_vars {
-                let upper = ext.name.to_ascii_uppercase();
-                if global_consts.contains(&upper) {
-                    local_consts.insert(upper);
-                }
-            }
-            for sub in &dfb.sections {
-                if sub.language == "ST"
-                    && let Some(text) = &sub.source
-                {
-                    checked += 1;
-                    let r = lint_st(text, Some(&local_scope), Some(&local_consts));
-                    total_errors += r.errors;
-                    total_warnings += r.warnings;
-                    if include_clean || !r.diagnostics.is_empty() {
-                        reports.push(json!({
-                            "container": format!("{}.{}", dfb.name, sub.name),
-                            "kind": "dfb",
-                            "result": r
-                        }));
-                    }
-                }
-            }
+            reports.push(report);
         }
     }
 

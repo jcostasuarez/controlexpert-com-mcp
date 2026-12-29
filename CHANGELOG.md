@@ -2,6 +2,35 @@
 
 All notable changes to `controlexpert-com-mcp` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **SFC charts are part of the logic (`src/xef/parse.rs`, `xref.rs`, `edit.rs`)**: transitions, step actions, action times, step supervision times and jumps are modelled. Their variables count as used, an undeclared one is reported as `CE2005`, and rename and delete take them into account. Before, renaming a transition variable wrote a broken project and reported success.
+- **Rename and delete reach every reference**: section activation conditions, element aliases, the Device DDT of a module and `execAfter` are renamed too, and a variable that is only an alias or a Device DDT can no longer be deleted by accident.
+- **Sections in a missing task**: adding one is now an error that lists the existing tasks, instead of a section that never runs. New sections continue the `SectionOrder` of the task.
+- **Names over 32 characters** are rejected in edits and reported as `CE1001`/`CE1002`.
+- **Shortened answers keep their counters (`src/tools/mod.rs`)**: when an answer exceeds the size limit only lists are cut, at any depth, and `truncated_lists` says how many items each kept and had.
+- **Operator screens written by Control Expert are placed (`parse.rs`, `render.rs`)**: `(top,left,bottom,right)` descriptions are read, and the result tells how many objects could not be drawn. Colours and animations are still not reproduced.
+- **`ce_project_analyze` works on its own**: it took the project for reading, which Control Expert refuses to analyze, so it always failed unless a write-access handle was passed.
+- **`ce_xef_st_lint` and `ce_xef_validate` give the same verdict (`src/xef/st_scope.rs`)**: the first reported SFC steps as undeclared variables and skipped the code of SFC actions and transitions.
+- **Every error code is documented (`src/error.rs`)**: 21 codes were in use without appearing in `ce://guide/codes` or giving a hint. An error can now only be built from the documented list.
+- **`ce://guide/codes` matches the validator**: both use one table (`DIAGNOSTIC_CODES`).
+- **Project ownership in the simulator check (`src/runtime/windows.rs`)**: a project is traced to the application it came from, so a verified simulator transfer no longer depends on how the reference was obtained.
+
+### Security
+- Dependencies with published advisories are updated: `zip` 2 to 9.10, `serde_json` and `tokio`. None of the affected `zip` functions (extracting to disk, encrypted entries) was in use.
+- Building while the application is connected to a PLC changes that PLC: it now also needs `CE_MCP_ALLOW_PLC_WRITE=1`.
+- Without `CE_MCP_ALLOW_PLC_CONNECTION=1` the simulator must be on this computer (loopback address, `TCPIP` driver). Writes always check it.
+
+### Changed
+- **One table of the places that name a variable (`src/xef/references.rs`)**: rename, delete, cross-references and the rename preview share it, and a test runs all of them on every place. The preview also lists the module that owns a Device DDT.
+- **One reader of operator screens and of file encodings (`src/xef/screen.rs`)**: replacing screens in Control Expert and querying or drawing them start from the same parsed content. An `.XFM` with a UTF-8 mark and invalid UTF-8 is now rejected instead of guessed.
+- **Layers (`src/session.rs`, `files.rs`, `page.rs`, `xef/xml.rs`)**: the workflows over Control Expert work with a `ComSession` instead of the whole server, and the file engine no longer uses the tool layer. All files are written the same way: staged, synced and replaced in one step, never through a link.
+- **RMCP SDK**: upgraded to `rmcp 3.17.1` (eight fewer dependencies). A handler that panics is now answered with an error, and buffers of large stdio messages are released.
+
+### Added
+- `ce_xef_validate` accepts `severity`, `offset` and `limit`, and lists errors first.
+
 ## [1.1.0] - 2026-12-01
 
 Comprehensive security, resilience, data-integrity, performance, LLM-ergonomics, and multi-version hardening release (197 passing tests, 0 Clippy warnings, smaller release binary with 15 fewer transitive crates).

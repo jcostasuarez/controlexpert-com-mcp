@@ -2,8 +2,9 @@
 //! enforcing [`PathPolicy`] and cooperative cancellation.
 
 use crate::{
-    config::{is_strictly_absolute, write_file_checked},
+    config::is_strictly_absolute,
     error::{Error, ErrorCode, Result as CeResult},
+    files::write_file_checked,
     server::Server,
     server_params::{CsvMode, XefBatchParams, XefDocExportParams, XefVariablesCsvParams},
     tools::{EXCHANGE_WRITE_EXTS, check_cancelled, load_xef_from_cache, run_blocking_with_ctx},
@@ -32,7 +33,7 @@ fn read_csv_bounded(raw_path: &str) -> CeResult<String> {
         )));
     }
     let f = std::fs::File::open(&path).map_err(|e| {
-        Error::from_code(
+        Error::new(
             ErrorCode::FileError,
             format!("Could not read CSV {raw_path}: {e}"),
         )
@@ -41,7 +42,7 @@ fn read_csv_bounded(raw_path: &str) -> CeResult<String> {
     f.take(MAX_CSV_READ_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| {
-            Error::from_code(
+            Error::new(
                 ErrorCode::FileError,
                 format!("Could not read CSV {raw_path}: {e}"),
             )
@@ -52,7 +53,7 @@ fn read_csv_bounded(raw_path: &str) -> CeResult<String> {
         )));
     }
     String::from_utf8(buf).map_err(|e| {
-        Error::from_code(
+        Error::new(
             ErrorCode::FileError,
             format!("CSV file {raw_path} is not valid UTF-8: {e}"),
         )
@@ -75,8 +76,8 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefDocExportParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
-        let path_policy = self.path_policy.clone();
+        let cache = self.session.xef_cache.clone();
+        let path_policy = self.session.path_policy.clone();
         self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
@@ -135,11 +136,11 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefBatchParams>,
     ) -> CallToolResult {
-        if let Err(e) = self.path_policy.require_writable("ce_xef_batch") {
+        if let Err(e) = self.session.path_policy.require_writable("ce_xef_batch") {
             return self.result(Err(e));
         }
-        let cache = self.xef_cache.clone();
-        let path_policy = self.path_policy.clone();
+        let cache = self.session.xef_cache.clone();
+        let path_policy = self.session.path_policy.clone();
         let install_dir = self.resolved_install_dir.to_string_lossy().into_owned();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_batch", move |cancel| {
@@ -196,8 +197,8 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefVariablesCsvParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
-        let path_policy = self.path_policy.clone();
+        let cache = self.session.xef_cache.clone();
+        let path_policy = self.session.path_policy.clone();
         let install_dir = self.resolved_install_dir.to_string_lossy().into_owned();
         self.result(
             run_blocking_with_ctx(

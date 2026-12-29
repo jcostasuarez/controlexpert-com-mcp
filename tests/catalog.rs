@@ -74,6 +74,8 @@ fn catalog_is_complete_and_interfaces_exist() {
             com.app_is_visible_get_op,
             com.app_project_get_op,
             com.app_select_target_get_op,
+            com.app_is_connected_get_op,
+            com.app_simulator_address_get_op,
             com.app_target_connection_close_op,
             com.display_start_op,
         ] {
@@ -226,6 +228,7 @@ fn supported_versions_and_profile_resolve_contract() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "uses Windows paths")]
 fn discovery_version_sorting_env_expansion_and_fixed_build_non_fallback() {
     // 1. Numeric version sorting: "16.0" must sort after "9.1" and "15.10" after "15.2".
     assert!(compare_version_strings("9.1", "16.0").is_lt());
@@ -320,4 +323,13 @@ fn search_paginates_without_losing_contract_identity() {
         c.search("", Some("UnityProServer.IVariables"), 0, 100)["total"],
         16
     );
+}
+
+#[test]
+fn reported_sdk_version_is_the_one_in_the_manifest() {
+    let manifest = include_str!("../Cargo.toml");
+    let version = controlexpert_com_mcp::server::RMCP_SDK_VERSION
+        .strip_prefix("RMCP ")
+        .unwrap();
+    assert!(manifest.contains(&format!("rmcp = {{ version = \"={version}\"")));
 }

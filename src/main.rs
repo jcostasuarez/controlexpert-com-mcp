@@ -1,7 +1,7 @@
 use controlexpert_com_mcp::{
     cli,
     config::{Config, USAGE},
-    server::{SERVER_NAME, Server},
+    server::{RMCP_SDK_VERSION, SERVER_NAME, Server},
     versions::Profile,
 };
 use rmcp::{ServiceExt, transport::stdio};
@@ -46,7 +46,7 @@ async fn main() -> ExitCode {
 
     if cfg.version {
         println!(
-            "{SERVER_NAME} {} (RMCP 3.12.0; Control Expert {})",
+            "{SERVER_NAME} {} ({RMCP_SDK_VERSION}; Control Expert {})",
             env!("CARGO_PKG_VERSION"),
             resolved_profile.version
         );
@@ -68,14 +68,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = server.runtime.clone();
+    let runtime = server.session.runtime.clone();
     eprintln!(
-        "{SERVER_NAME} {}: Control Expert {} ({}), profile={}, read_only={}, com_runtime={}, stdio transport, RMCP 3.12.0",
+        "{SERVER_NAME} {}: Control Expert {} ({}), profile={}, read_only={}, com_runtime={}, stdio transport, {RMCP_SDK_VERSION}",
         env!("CARGO_PKG_VERSION"),
-        server.catalog.profile.version,
+        server.session.catalog.profile.version,
         profile_match.as_str(),
         cfg.profile.as_str(),
-        server.path_policy.is_read_only(),
+        server.session.path_policy.is_read_only(),
         runtime.is_some(),
     );
 

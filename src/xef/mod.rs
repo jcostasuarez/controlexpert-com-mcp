@@ -7,10 +7,14 @@ pub mod edit;
 pub mod model;
 pub mod parse;
 pub mod query;
+pub mod references;
 pub mod render;
 pub mod render_png;
+pub mod screen;
 pub mod st_lint;
+pub mod st_scope;
 pub mod validate;
+pub mod xml;
 pub mod xref;
 pub mod xsd;
 

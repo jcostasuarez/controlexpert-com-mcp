@@ -661,6 +661,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "uses Windows paths")]
     fn infer_version_prefers_pserver_then_dir_then_registry_hint() {
         let dir = Path::new(r"C:\Program Files (x86)\Schneider Electric\Control Expert 15.1");
         assert_eq!(infer_version(Some("15.1.0.0"), dir, None), "15.1");
@@ -677,6 +678,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "uses Windows paths")]
     fn infer_version_never_falls_back_to_internal_fixed_build_number() {
         let fixed_only = BinaryVersion {
             product_version: None,

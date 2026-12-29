@@ -1,19 +1,16 @@
 //! CLI configuration, tool profiles, and unified path write-protection (`PathPolicy`).
 
+use crate::files::is_symlink_or_reparse;
 use crate::{
     catalog::Operation,
-    error::{Error, ErrorCode, Result as CeResult},
+    error::{Error, Result as CeResult},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::Duration,
 };
 
 pub const ENV_PROTECT: &str = "CE_MCP_PROTECT";
@@ -814,165 +811,6 @@ pub fn write_path_parameters(op: &Operation) -> Vec<&str> {
         .collect()
 }
 
-pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
-static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Writes `bytes` to `path` safely:
-/// - Checks cooperative `cancel` flag before touching disk and before commit.
-/// - When `overwrite == false`, uses atomic `OpenOptions::create_new(true)` so
-///   an existing file or symlink can never be clobbered.
-/// - When `overwrite == true`, rejects symlinks/reparse points, writes to a
-///   sibling temporary file with `sync_all()`, and atomically replaces `path`.
-pub fn write_file_checked(
-    path: &Path,
-    bytes: &[u8],
-    overwrite: bool,
-    cancel: Option<&AtomicBool>,
-) -> CeResult<()> {
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err(Error::from_code(
-            ErrorCode::Cancelled,
-            "Operation cancelled by MCP client before writing file",
-        ));
-    }
-
-    if !overwrite {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    Error::overwrite_refused(format!(
-                        "Destination already exists (pass overwrite=true to replace): {}",
-                        path.display()
-                    ))
-                } else {
-                    Error::from_code(
-                        ErrorCode::FileError,
-                        format!("Could not create {}: {e}", path.display()),
-                    )
-                }
-            })?;
-        f.write_all(bytes).map_err(|e| {
-            let _ = std::fs::remove_file(path);
-            Error::from_code(
-                ErrorCode::FileError,
-                format!("Could not write {}: {e}", path.display()),
-            )
-        })?;
-        let _ = f.sync_all();
-        return Ok(());
-    }
-
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && is_symlink_or_reparse(&meta)
-    {
-        return Err(Error::protected(format!(
-            "Refusing to write through a symbolic link or reparse point: {}",
-            path.display()
-        )));
-    }
-
-    let parent = path.parent().ok_or_else(|| {
-        Error::invalid(format!(
-            "Destination path has no parent directory: {}",
-            path.display()
-        ))
-    })?;
-    let pid = std::process::id();
-    let seq = WRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("output");
-    let tmp_path = parent.join(format!(".{file_name}.ce_tmp_{pid}_{seq}_{nanos}"));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::from_code(
-            ErrorCode::FileError,
-            format!("Could not stage temporary file for {}: {e}", path.display()),
-        ));
-    }
-
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::from_code(
-            ErrorCode::Cancelled,
-            "Operation cancelled by MCP client before committing write",
-        ));
-    }
-
-    if let Err(e) = replace_file_atomic(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::from_code(
-            ErrorCode::FileError,
-            format!("Could not commit write to {}: {e}", path.display()),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn replace_file_atomic(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
-    use windows::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    use windows::core::PCWSTR;
-
-    let src_w: Vec<u16> = tmp_path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let dst_w: Vec<u16> = dest
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src_w.as_ptr()),
-            PCWSTR(dst_w.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(|e| std::io::Error::other(e.message()))
-}
-
-#[cfg(not(windows))]
-fn replace_file_atomic(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
-    std::fs::rename(tmp_path, dest)
-}
-
 /// Backward-compatible write-protection check used by `src/xef/edit.rs` and
 /// existing unit/integration tests. Delegates to the unified [`NormalizedPath`]
 /// component matcher so UNC paths, `..` segments, and Unicode case-folding are
@@ -1071,6 +909,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "uses Windows paths")]
     fn parses_protect_allow_root_and_env_vars() {
         assert!(parse("--protect relative\\dir").is_err());
         assert!(parse("--allow-root ./relative").is_err());
@@ -1098,6 +937,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "uses Windows paths")]
     fn enforces_write_protection() {
         let protected = vec![PathBuf::from(r"C:\Protected\Plant")];
         assert!(

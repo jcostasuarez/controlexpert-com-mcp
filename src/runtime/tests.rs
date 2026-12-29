@@ -1,5 +1,5 @@
 use super::*;
-use crate::com_scope::{ComScope, collect_objects};
+use crate::com_scope::ComScope;
 use crate::server::Server;
 use std::sync::atomic::AtomicUsize;
 
@@ -52,7 +52,7 @@ impl Backend for FakeBackend {
                         if let Some(gate) = &self.gate {
                             let _ = gate.recv();
                         }
-                        Err(Error::new("com_error", "RPC_E_CALL_CANCELED"))
+                        Err(Error::new(ErrorCode::ComError, "RPC_E_CALL_CANCELED"))
                     })?;
                 } else if class_id == "panic" {
                     self.create();
@@ -63,7 +63,7 @@ impl Backend for FakeBackend {
             Action::SessionStart { .. } => {
                 self.create(); // Broker created, then opening partially succeeds.
                 self.create();
-                Err(Error::new("fixture_open_failed", "Opening failed"))
+                Err(Error::new(ErrorCode::SchemaNotFound, "Opening failed"))
             }
             Action::Reset => {
                 let n = self.release_handles(&self.handles_since(0));
@@ -178,7 +178,7 @@ async fn failed_session_releases_partial_references_but_preserves_existing_handl
         .execute(Action::SessionStart { file_path: None })
         .await
         .unwrap_err();
-    assert_eq!(error.code, "fixture_open_failed");
+    assert_eq!(error.code, "schema_not_found");
     assert_eq!(
         runtime.execute(Action::Objects).await.unwrap()["objects"],
         json!([old])
@@ -291,13 +291,13 @@ async fn shutdown_waits_for_active_call_skips_queue_and_survives_waiter_cancella
 #[tokio::test]
 async fn worker_initialization_failure_still_allows_orderly_shutdown() {
     let runtime = Runtime::start_worker::<FakeBackend>(
-        || Err(Error::new("fixture_init_failed", "initialization failed")),
+        || Err(Error::new(ErrorCode::RenderError, "initialization failed")),
         Options::new(Duration::from_secs(1), None),
     )
     .unwrap();
     assert_eq!(
         runtime.execute(Action::Objects).await.unwrap_err().code,
-        "fixture_init_failed"
+        "render_error"
     );
     runtime.shutdown().await.unwrap();
     assert_eq!(runtime.status()["worker_running"], false);
@@ -507,11 +507,11 @@ async fn com_scope_drop_releases_nested_handles_in_reverse_order() {
     });
 
     let mut server = Server::new("15.1").unwrap();
-    let initial = server.runtime.replace(mock);
+    let initial = server.session.runtime.replace(mock);
     initial.unwrap().shutdown().await.unwrap();
 
     let expected_release_order = {
-        let mut scope = ComScope::new(&server);
+        let mut scope = ComScope::new(&server.session);
         let _ = scope
             .call_raw("app:1", "UnityProServer.IApplication.Project:get", &[])
             .await
@@ -531,6 +531,7 @@ async fn com_scope_drop_releases_nested_handles_in_reverse_order() {
 
     // Any subsequent STA operation drains cleanup_rx before running.
     let _ = server
+        .session
         .runtime
         .as_ref()
         .unwrap()
@@ -538,7 +539,14 @@ async fn com_scope_drop_releases_nested_handles_in_reverse_order() {
         .await
         .unwrap();
     assert_eq!(*released.lock().unwrap(), expected_release_order);
-    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
+    server
+        .session
+        .runtime
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
 }
 
 #[test]

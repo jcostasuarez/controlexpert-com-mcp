@@ -4,7 +4,7 @@
 [![Language](https://img.shields.io/badge/Rust-100%25%20native-DEA584)](#build-and-run)
 [![MCP](https://img.shields.io/badge/MCP-43%20tools%20%7C%2027%20offline%20%7C%2017%20compact-2ea44f)](#tools)
 
-An offline-first and COM/UDE automation **Model Context Protocol (MCP)** server over `stdio` for **EcoStruxure Control Expert** (ships with the 15.1 COM/UDE catalog and `--ce-version auto` auto-detection; offline XML engine works across Unity Pro & Control Expert 14.x/15.x/16.x), written in pure Rust with **RMCP 3.12.0**.
+An offline-first and COM/UDE automation **Model Context Protocol (MCP)** server over `stdio` for **EcoStruxure Control Expert** (ships with the 15.1 COM/UDE catalog and `--ce-version auto` auto-detection; offline XML engine works across Unity Pro & Control Expert 14.x/15.x/16.x), written in pure Rust with **RMCP 3.17.1**.
 
 > **Unofficial project.** It is not affiliated with, endorsed by or supported by Schneider Electric. EcoStruxure and Control Expert are trademarks of their respective owners and are used here only to describe compatibility.
 

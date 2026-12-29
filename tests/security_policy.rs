@@ -1,13 +1,14 @@
+use controlexpert_com_mcp::files::write_file_checked;
+use controlexpert_com_mcp::xef::query::{XefSectionsParams, XefVariablesParams};
 use controlexpert_com_mcp::{
     catalog::Catalog,
     config::{
         Config, ENV_ALLOW_ROOTS, ENV_PROTECT, ENV_READ_ONLY, NormalizedPath, PathPolicy,
-        ToolProfile, USAGE, is_path_like_param, write_file_checked, write_path_parameters,
+        ToolProfile, USAGE, is_path_like_param, write_path_parameters,
     },
-    error::{Error, ErrorCode, default_hint},
+    error::{Error, ErrorCode},
     project_ops::{self, ProjectExportXefParams, ProjectSaveParams},
     server::{READ_ONLY_HIDDEN_TOOLS, Server},
-    server_params::{XefSectionsParams, XefVariablesParams},
     versions::Profile,
     xef::{parse::parse_xml, query},
 };
@@ -37,6 +38,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "uses Windows paths")]
 fn config_cli_parses_equals_form_env_vars_and_rejects_relative_dirs() {
     assert!(USAGE.contains("--include-unused"));
     assert!(USAGE.contains("--allow-root"));
@@ -90,6 +92,7 @@ fn config_cli_parses_equals_form_env_vars_and_rejects_relative_dirs() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "uses Windows paths")]
 fn path_policy_handles_unc_verbatim_dotdot_case_and_system_protections() {
     if cfg!(windows) {
         // Verbatim UNC vs standard UNC.
@@ -278,6 +281,7 @@ fn read_only_mode_hides_mutating_tools_and_blocks_writes() {
     let dir = temp_dir("ro");
     let target = dir.join("out.md");
     let err = srv
+        .session
         .path_policy
         .resolve_write(&target.to_string_lossy(), &["md"], false)
         .unwrap_err();
@@ -294,11 +298,11 @@ fn offline_profile_does_not_spawn_com_runtime_and_annotations_are_accurate() {
     })
     .unwrap();
     assert!(
-        offline.runtime.is_none(),
+        offline.session.runtime.is_none(),
         "offline profile must NOT spawn the COM STA runtime"
     );
     assert_eq!(
-        offline.require_runtime().err().unwrap().code,
+        offline.session.require_runtime().err().unwrap().code,
         "offline_mode"
     );
 
@@ -417,6 +421,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
             args.insert("varSaveParametersArray".to_owned(), json!([]));
         }
         let err = srv
+            .session
             .invoke_api_call("h:1".into(), api_id, args)
             .await
             .unwrap_err();
@@ -430,7 +435,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
 
     // ce_project_save(save_as=...) into protected dir fails before COM.
     let err = project_ops::project_save(
-        &srv,
+        &srv.session,
         ProjectSaveParams {
             handle: "app:1".into(),
             project: None,
@@ -444,7 +449,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
 
     // ce_project_export_xef outside allow-root fails before COM.
     let err = project_ops::project_export_xef(
-        &srv,
+        &srv.session,
         ProjectExportXefParams {
             handle: "app:1".into(),
             project: None,
@@ -466,6 +471,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
     })
     .unwrap();
     let err = ro_srv
+        .session
         .invoke_api_call(
             "h:1".into(),
             "UnityProServer.IProject.Name:get",
@@ -476,7 +482,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
     assert_eq!(err.code, "read_only_mode");
 
     let err = project_ops::project_save(
-        &ro_srv,
+        &ro_srv.session,
         ProjectSaveParams {
             handle: "app:1".into(),
             project: None,
@@ -711,10 +717,10 @@ fn xef_query_and_typed_error_hints_work_without_mcp() {
     assert_eq!(secs["total"], 1);
 
     let err = query::read_section(&doc, "DoesNotExist").unwrap_err();
-    assert_eq!(err.code, ErrorCode::SectionNotFound.as_str());
-    assert_eq!(err.hint.as_deref(), default_hint("section_not_found"));
+    assert_eq!(err.code, ErrorCode::SectionNotFound);
+    assert_eq!(err.hint.as_deref(), Some(ErrorCode::SectionNotFound.hint()));
 
-    // Verify all required error codes have hints.
+    // Codes that clients rely on keep their text.
     for code in [
         "file_error",
         "section_not_found",
@@ -726,9 +732,35 @@ fn xef_query_and_typed_error_hints_work_without_mcp() {
         "read_only_mode",
         "overwrite_refused",
     ] {
-        let e = Error::new(code, "test");
+        let known = ErrorCode::ALL.iter().find(|c| c.as_str() == code);
+        let e = Error::new(*known.unwrap_or_else(|| panic!("{code} is gone")), "test");
         assert!(e.hint.is_some(), "expected hint for {code}");
         let serialized: Value = serde_json::to_value(&e).unwrap();
         assert_eq!(serialized["code"], code);
     }
+}
+
+/// Every writer goes through `files`, which leaves the destination alone when it fails and never
+/// leaves its temporary file behind.
+#[test]
+fn replacing_a_file_is_all_or_nothing() {
+    let dir = std::env::temp_dir().join(format!("ce-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("señales ñ.csv");
+    write_file_checked(&target, b"one", false, None).unwrap();
+    write_file_checked(&target, b"two", true, None).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"two");
+    // A folder in the way cannot be replaced by a file.
+    let folder = dir.join("folder");
+    std::fs::create_dir_all(folder.join("inside")).unwrap();
+    let err = write_file_checked(&folder, b"x", true, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::FileError);
+    assert!(folder.join("inside").is_dir());
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().contains("ce_tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

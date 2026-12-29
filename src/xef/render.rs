@@ -1,8 +1,8 @@
 //! Pure-Rust SVG 1.1 renderer and layout checker for Control Expert `<IOScreen>` operator screens.
 
-use super::edit::{xml_escape_attr, xml_escape_text};
 use super::model::ScreenDef;
-use crate::error::{Error, Result};
+use super::xml::{xml_escape_attr, xml_escape_text};
+use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -31,6 +31,10 @@ pub struct ScreenRenderResult {
     pub height: u32,
     pub object_count: usize,
     pub rendered_geometry_count: usize,
+    /// Objects of the screen that the picture does not show.
+    pub unrendered_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub layout_issues: Vec<LayoutIssue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_svg: Option<String>,
@@ -44,14 +48,14 @@ pub struct ScreenRenderResult {
 pub fn validate_canvas_bounds(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 {
         return Err(Error::new(
-            "render_error",
+            ErrorCode::RenderError,
             format!("Canvas dimensions must be non-zero (got {width}x{height})"),
         ));
     }
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     if width > MAX_CANVAS_SIDE || height > MAX_CANVAS_SIDE || pixels > MAX_CANVAS_PIXELS {
         return Err(Error::new(
-            "render_error",
+            ErrorCode::RenderError,
             format!(
                 "Canvas size {width}x{height} ({pixels} pixels) exceeds maximum allowed bounds ({MAX_CANVAS_SIDE}px per side, {MAX_CANVAS_PIXELS} total pixels)"
             ),
@@ -170,10 +174,12 @@ fn render_screen_svg_with_dims(
     );
 
     let mut rendered_geometry_count = 0usize;
+    let mut missing: Vec<&str> = Vec::new();
     for obj in &screen.objects {
         let (Some(raw_x), Some(raw_y), Some(raw_ow), Some(raw_oh)) =
             (obj.x, obj.y, obj.width, obj.height)
         else {
+            missing.push(obj.object_id.as_str());
             continue;
         };
         rendered_geometry_count += 1;
@@ -297,6 +303,14 @@ fn render_screen_svg_with_dims(
             if is_background_or_divider(kb) {
                 continue;
             }
+            // Drawings of alternative states are stacked on the same spot.
+            if (ax1, ay1, ax2, ay2) == (bx1, by1, bx2, by2)
+                && [ka, kb]
+                    .iter()
+                    .all(|k| matches!(*k, "text" | "ellipse" | "polygon"))
+            {
+                continue;
+            }
             let ox = ax2.min(bx2).saturating_sub(ax1.max(bx1));
             let oy = ay2.min(by2).saturating_sub(ay1.max(by1));
             if ox > 2 && oy > 2 {
@@ -319,12 +333,25 @@ fn render_screen_svg_with_dims(
     }
 
     let _ = writeln!(svg, "</svg>");
+    let warning = (!missing.is_empty()).then(|| {
+        let mut ids = missing.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        format!(
+            "The picture is incomplete: {} of {} objects are not drawn because their description has no readable position (objectID {})",
+            missing.len(),
+            screen.objects.len(),
+            ids.join(", ")
+        )
+    });
     ScreenRenderResult {
         screen: screen.name.clone(),
         width: w,
         height: h,
         object_count: screen.objects.len(),
         rendered_geometry_count,
+        unrendered_count: missing.len(),
+        warning,
         layout_issues,
         saved_svg: None,
         saved_png: None,

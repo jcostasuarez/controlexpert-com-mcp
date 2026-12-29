@@ -1,7 +1,7 @@
 use super::{Action, diagnostics::Trace};
 use crate::{
     catalog::{Catalog, Operation, Type},
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
     policy::{self, ExecutionPolicy, Restriction},
 };
 use ::windows::{
@@ -225,10 +225,31 @@ pub fn pump_messages() {
         }
     }
 }
+fn simulator_endpoint_blocked(op: &Operation) -> Error {
+    policy::blocked(
+        op,
+        "simulator_not_on_this_computer",
+        policy::ENV_PLC_CONNECTION,
+        "Blocked: without the PLC connection unlock the simulator must be on this computer (127.0.0.1 or localhost, any port, over TCPIP).",
+    )
+}
+/// Adds to a policy error why the live check behind it could not be completed.
+fn with_verification(mut error: Error, cause: Option<Error>) -> Error {
+    if let Some(cause) = cause
+        && let Some(details) = error.details.as_mut().and_then(Value::as_object_mut)
+    {
+        details.insert("verification_error".into(), json!(cause));
+    }
+    error
+}
 struct Object {
     value: IUnknown,
     interface: Option<String>,
     serial: u64,
+    /// COM identity of the application this object was obtained from. Control
+    /// Expert can hand out a different proxy per request for the same project,
+    /// so comparing project identities alone misses the owner.
+    owner: Option<usize>,
 }
 pub struct State {
     catalog: Arc<Catalog>,
@@ -276,7 +297,7 @@ impl State {
     fn object(&self, handle: &str) -> Result<&Object> {
         self.objects.get(handle).ok_or_else(|| {
             Error::new(
-                "invalid_handle",
+                ErrorCode::InvalidHandle,
                 "Unknown or released object; handles are only valid in this MCP process",
             )
         })
@@ -284,7 +305,7 @@ impl State {
     fn store(&mut self, value: IUnknown, interface: Option<String>) -> Result<Value> {
         if self.objects.len() >= 10_000 {
             return Err(Error::new(
-                "object_limit",
+                ErrorCode::ObjectLimit,
                 "Object limit reached; release handles",
             ));
         }
@@ -299,6 +320,7 @@ impl State {
                 value,
                 interface: interface.clone(),
                 serial: self.next_id,
+                owner: None,
             },
         );
         Ok(json!({"$object":handle,"interface":interface}))
@@ -317,7 +339,7 @@ impl State {
             return Ok(());
         }
         let mut error = Error::new(
-            "application_not_ready",
+            ErrorCode::ApplicationNotReady,
             "First open Control Expert with ce_session_start and keep the IApplication handle. An external window or process does not enable this MCP session.",
         );
         error.details = Some(json!({
@@ -360,7 +382,7 @@ impl State {
     /// A PLC connection flag lives as long as some handle still reaches that
     /// application; afterwards a reused COM address must not inherit it.
     fn forget_plc_connections(&mut self, released_apps: &[usize]) {
-        if released_apps.is_empty() || self.plc_connections.is_empty() {
+        if released_apps.is_empty() {
             return;
         }
         let remaining: HashSet<usize> = self
@@ -372,6 +394,11 @@ impl State {
         for identity in released_apps {
             if !remaining.contains(identity) {
                 self.plc_connections.remove(identity);
+                for object in self.objects.values_mut() {
+                    if object.owner == Some(*identity) {
+                        object.owner = None;
+                    }
+                }
             }
         }
     }
@@ -389,7 +416,7 @@ impl State {
         let released = self.release_handles(&self.handles_since(0));
         self.plc_connections.clear();
         let mut error = Error::new(
-            "control_expert_disconnected",
+            ErrorCode::ControlExpertDisconnected,
             format!(
                 "Control Expert is no longer reachable ({}): the COM server crashed, was closed or restarted. All {released} COM handles of this session were released.",
                 cause.message
@@ -452,7 +479,7 @@ impl State {
             Action::Release { handle } => {
                 if !self.objects.contains_key(&handle) {
                     return Err(Error::new(
-                        "invalid_handle",
+                        ErrorCode::InvalidHandle,
                         "Object already released or unknown",
                     ));
                 }
@@ -478,7 +505,7 @@ impl State {
         let broker_ms = started.elapsed().as_millis();
         let handle = broker["$object"]
             .as_str()
-            .ok_or_else(|| Error::new("invalid_result", "Broker without handle"))?
+            .ok_or_else(|| Error::new(ErrorCode::InvalidResult, "Broker without handle"))?
             .to_owned();
         let (id, arguments, phase) = match file_path {
             Some(path) => (
@@ -498,7 +525,7 @@ impl State {
         let opening_ms = opening.elapsed().as_millis();
         if app["return"]["$object"].as_str().is_none() {
             return Err(Error::new(
-                "invalid_result",
+                ErrorCode::InvalidResult,
                 "The open finished without an application reference",
             ));
         }
@@ -675,7 +702,7 @@ impl State {
         let p = self.probe(false)?;
         if p["compatible"] != true {
             let mut err = Error::new(
-                "version_mismatch",
+                ErrorCode::VersionMismatch,
                 format!(
                     "Profile {} is incompatible with {} ({})",
                     self.catalog.profile.version, p["installed_version"], p["binary_source"]
@@ -697,7 +724,7 @@ impl State {
     fn create(&mut self, class_id: &str) -> Result<Value> {
         if self.com().is_direct_activation_blocked(class_id) {
             return Err(Error::new(
-                "operation_blocked",
+                ErrorCode::OperationBlocked,
                 "Start Control Expert through ce_session_start or the broker methods; activating the application directly does not guarantee a headless start.",
             ));
         }
@@ -767,7 +794,7 @@ impl State {
             }
             if !self.known_application(&self.object(handle)?.value)? {
                 return Err(Error::new(
-                    "application_not_ready",
+                    ErrorCode::ApplicationNotReady,
                     "The viewer requires an application of this client started headless.",
                 ));
             }
@@ -941,6 +968,7 @@ impl State {
                     }
                 }
             }
+            self.inherit_owner(handle, &self.handles_since(checkpoint))?;
             Ok(json!({"api_id":op.id,"return":value,"outputs":outputs}))
         })();
         if let Err(error) = &mut serialized {
@@ -981,17 +1009,39 @@ impl State {
             "note": format!("View of the agent session. Editing through COM remains available under the policy; the UI was opened with {}.", com.hmi_read_only_enum)
         }))
     }
-    fn project_uses_simulator(&mut self, project_handle: &str) -> Result<bool> {
+    /// Remembers which application the objects returned by a call belong to.
+    fn inherit_owner(&mut self, source: &str, new_handles: &[String]) -> Result<()> {
+        let source_object = self.object(source)?;
+        let owner = if source_object.interface.as_deref() == Some(self.com().application_interface)
+        {
+            Some(self.identity(source)?)
+        } else {
+            source_object.owner
+        };
+        for handle in new_handles {
+            if let Some(object) = self.objects.get_mut(handle) {
+                object.owner = owner;
+            }
+        }
+        Ok(())
+    }
+    /// Handle of the application that owns a project. A simulator selected in
+    /// another application must never authorize it.
+    fn owning_application(&mut self, project_handle: &str) -> Result<Option<String>> {
         let com = self.com();
-        // Compare COM identity against each application's CURRENT project.
-        // A simulator selected in another application must never authorize it.
-        let project: IUnknown = self.object(project_handle)?.value.cast()?;
         let apps: Vec<String> = self
             .objects
             .iter()
             .filter(|(_, object)| object.interface.as_deref() == Some(com.application_interface))
             .map(|(handle, _)| handle.clone())
             .collect();
+        if let Some(owner) = self.object(project_handle)?.owner {
+            return Ok(apps
+                .into_iter()
+                .find(|app| self.identity(app).is_ok_and(|id| id == owner)));
+        }
+        // Unknown origin: compare with each application's CURRENT project.
+        let project: IUnknown = self.object(project_handle)?.value.cast()?;
         let project_op = self
             .catalog
             .prepare(com.app_project_get_op, &BTreeMap::new())?;
@@ -1006,13 +1056,42 @@ impl State {
                 Ok(current.as_raw() == project.as_raw())
             })();
             self.release_handles(&self.handles_since(checkpoint));
-            // An inaccessible or closed application cannot authorize this transfer.
-            if !matches!(same_project, Ok(true)) {
-                continue;
+            // An inaccessible or closed application cannot authorize this call.
+            if matches!(same_project, Ok(true)) {
+                return Ok(Some(app));
             }
-            return self.application_targets_simulator(&app);
         }
-        Ok(false)
+        Ok(None)
+    }
+    fn project_uses_simulator(&mut self, project_handle: &str) -> Result<bool> {
+        match self.owning_application(project_handle)? {
+            Some(app) => self.application_targets_simulator(&app),
+            None => Ok(false),
+        }
+    }
+    /// True when a build cannot reach a controller: the owning application is
+    /// offline or connected to the simulator of this computer.
+    fn build_stays_off_plc(&mut self, project_handle: &str) -> Result<bool> {
+        let Some(app) = self.owning_application(project_handle)? else {
+            return Ok(false);
+        };
+        let connected_op = self
+            .catalog
+            .prepare(self.com().app_is_connected_get_op, &BTreeMap::new())?;
+        let connected = self.call(&app, &connected_op, &BTreeMap::new())?;
+        if connected["return"] == json!(0) {
+            return Ok(true);
+        }
+        self.application_targets_simulator(&app)
+    }
+    fn simulator_is_local(&mut self, app: &str) -> Result<bool> {
+        let address_op = self
+            .catalog
+            .prepare(self.com().app_simulator_address_get_op, &BTreeMap::new())?;
+        let address = self.call(app, &address_op, &BTreeMap::new())?;
+        Ok(address["return"]
+            .as_str()
+            .is_some_and(policy::is_loopback_address))
     }
     fn application_targets_simulator(&mut self, app: &str) -> Result<bool> {
         let com = self.com();
@@ -1028,7 +1107,10 @@ impl State {
             .catalog
             .symbolic_enum(&target_op.return_type, com.simulator_target_enum)?;
         let result = self.call(app, &target_op, &BTreeMap::new())?;
-        Ok(result["return"] == simulator)
+        if result["return"] != simulator {
+            return Ok(false);
+        }
+        self.simulator_is_local(app)
     }
     /// Checks that need the call arguments or the live application state.
     /// Returns, for TargetConnectionOpen, whether the target is a PLC.
@@ -1047,7 +1129,9 @@ impl State {
                     .parameters
                     .iter()
                     .find(|p| p.name == com.target_connection_param)
-                    .ok_or_else(|| Error::new("invalid_catalog", "Missing target parameter"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::InvalidCatalog, "Missing target parameter")
+                    })?;
                 let simulator = self
                     .catalog
                     .symbolic_enum(&parameter.com_type, com.simulator_target_enum)?;
@@ -1069,7 +1153,39 @@ impl State {
                         ),
                     ));
                 }
+                if !to_plc
+                    && !self.policy.allow_plc_connection
+                    && !self.simulator_is_local(handle)?
+                {
+                    return Err(simulator_endpoint_blocked(op));
+                }
                 Ok(Some(to_plc))
+            }
+            Restriction::SimulatorEndpoint if !self.policy.allow_plc_connection => {
+                let text = |name: &str| arguments.get(name).and_then(Value::as_str);
+                let allowed = text(com.simulator_address_param)
+                    .is_some_and(policy::is_loopback_address)
+                    || text(com.simulator_driver_param)
+                        .is_some_and(|d| d.trim().eq_ignore_ascii_case(com.simulator_driver));
+                if allowed {
+                    Ok(None)
+                } else {
+                    Err(simulator_endpoint_blocked(op))
+                }
+            }
+            Restriction::Build if !self.policy.allow_plc_write => {
+                match self.build_stays_off_plc(handle) {
+                    Ok(true) => Ok(None),
+                    verification => Err(with_verification(
+                        policy::blocked(
+                            op,
+                            "online_build_disabled",
+                            policy::ENV_PLC_WRITE,
+                            "Blocked: the application is connected to a PLC, or it could not be verified that it is not. An online build changes the running PLC.",
+                        ),
+                        verification.err(),
+                    )),
+                }
             }
             Restriction::PlcWrite {
                 simulator_exempt: true,
@@ -1081,28 +1197,15 @@ impl State {
                 };
                 match verification {
                     Ok(true) => Ok(None),
-                    verification => {
-                        let mut error = policy::blocked(
+                    verification => Err(with_verification(
+                        policy::blocked(
                             op,
                             "plc_write_disabled_or_target_unverified",
                             policy::ENV_PLC_WRITE,
                             "Blocked: the simulator target of the owning application could not be verified. Writing to a PLC requires an explicit unlock.",
-                        );
-                        if let Err(cause) = verification {
-                            let cause = json!(cause);
-                            if let Some(details) =
-                                error.details.as_mut().and_then(Value::as_object_mut)
-                            {
-                                details.insert("verification_error".into(), cause);
-                            } else {
-                                let original = error.details.take();
-                                error.details = Some(
-                                    json!({"original_details":original,"verification_error":cause}),
-                                );
-                            }
-                        }
-                        Err(error)
-                    }
+                        ),
+                        verification.err(),
+                    )),
                 }
             }
             _ => Ok(None),
@@ -1270,7 +1373,10 @@ impl State {
                 let vt = if kind == "bytes" { VT_UI1 } else { VT_VARIANT };
                 let psa = unsafe { SafeArrayCreateVector(vt, 0, items.len() as u32) };
                 if psa.is_null() {
-                    return Err(Error::new("allocation_failed", "SafeArrayCreateVector"));
+                    return Err(Error::new(
+                        ErrorCode::AllocationFailed,
+                        "SafeArrayCreateVector",
+                    ));
                 }
                 let mut result = VARIANT::default();
                 unsafe {
@@ -1303,7 +1409,10 @@ impl State {
     }
     fn output(&mut self, v: &VARIANT, expected: Option<&Type>, depth: usize) -> Result<Value> {
         if depth > 16 {
-            return Err(Error::new("result_too_deep", "COM result exceeds depth 16"));
+            return Err(Error::new(
+                ErrorCode::ResultTooDeep,
+                "COM result exceeds depth 16",
+            ));
         }
         if v.vt().0 & VT_BYREF.0 != 0 {
             let mut copied = VARIANT::default();
@@ -1371,7 +1480,7 @@ impl State {
         let version = BSTR::try_from(&version)?.to_string();
         if !self.catalog.profile.accepts_runtime_version(&version) {
             return Err(Error::new(
-                "version_mismatch",
+                ErrorCode::VersionMismatch,
                 format!(
                     "The session returned Control Expert {version}; {} is required",
                     self.catalog.profile.version
@@ -1404,7 +1513,7 @@ impl State {
         let visible = self.application_property(obj, self.com().app_is_visible_get_op)?;
         if visible.vt() != VT_I4 || i32::try_from(&visible)? != 0 {
             return Err(Error::new(
-                "headless_required",
+                ErrorCode::HeadlessRequired,
                 "Control Expert returned a visible application or could not confirm IsVisible=0. That session is not adopted; start a headless application and use ce_viewer_open to observe it read-only.",
             ));
         }
@@ -1455,7 +1564,7 @@ impl State {
         }
         if total > 1_000_000 {
             return Err(Error::new(
-                "result_too_large",
+                ErrorCode::ResultTooLarge,
                 "SAFEARRAY exceeds 1,000,000 elements",
             ));
         }
@@ -1550,7 +1659,7 @@ fn parse_guid(value: &str) -> Result<GUID> {
 fn first_parameter(op: &Operation) -> Result<&crate::catalog::Parameter> {
     op.parameters.first().ok_or_else(|| {
         Error::new(
-            "invalid_catalog",
+            ErrorCode::InvalidCatalog,
             format!("{} has no parameters in the catalog", op.id),
         )
     })
@@ -1563,7 +1672,7 @@ fn query_dispatch(obj: &IUnknown, iid: &str) -> Result<IDispatch> {
     }
     if raw.is_null() {
         return Err(Error::new(
-            "null_interface",
+            ErrorCode::NullInterface,
             "QueryInterface returned a null pointer",
         ));
     }
@@ -1671,7 +1780,7 @@ fn by_ref(slot: &mut VARIANT, t: &Type) -> Result<VARIANT> {
 fn read_binary_version_required(path: &Path) -> Result<crate::versions::discovery::BinaryVersion> {
     crate::versions::discovery::read_binary_version(path).ok_or_else(|| {
         Error::new(
-            "installation_not_found",
+            ErrorCode::InstallationNotFound,
             format!("Could not read the version of {}", path.display()),
         )
     })

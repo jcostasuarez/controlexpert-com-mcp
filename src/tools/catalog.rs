@@ -7,7 +7,7 @@ use crate::{
     server::{DISCLAIMER, RMCP_SDK_VERSION, SERVER_NAME, Server},
     server_params::{CatalogList, Id, Search},
     suggest::format_suggestions,
-    tools::parse_limit,
+    tools::{EXCHANGE_WRITE_EXTS, parse_limit},
     versions::Profile,
 };
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult};
@@ -16,11 +16,11 @@ use serde_json::json;
 impl Server {
     /// Builds the structured JSON payload returned by `ce_info`.
     pub fn info_payload(&self) -> serde_json::Value {
-        let callable = self.catalog.invocable_count();
-        let (cached_files, cache_hits, cache_misses) = self.xef_cache.stats();
+        let callable = self.session.catalog.invocable_count();
+        let (cached_files, cache_hits, cache_misses) = self.session.xef_cache.stats();
         let enabled_tools = self.enabled_tool_names();
         let exposed_tools = enabled_tools.len();
-        let read_only = self.path_policy.is_read_only();
+        let read_only = self.session.path_policy.is_read_only();
         let resource_uris: Vec<String> = resources::list_resources_for_profile(self.profile)
             .resources
             .into_iter()
@@ -36,8 +36,9 @@ impl Server {
             .into_iter()
             .map(|p| p.name)
             .collect();
-        let runtime_status = self.runtime.as_ref().map(|r| r.status());
+        let runtime_status = self.session.runtime.as_ref().map(|r| r.status());
         let execution_policy = self
+            .session
             .runtime
             .as_ref()
             .map(|r| r.execution_policy())
@@ -86,7 +87,7 @@ impl Server {
             "max_response_bytes": self.max_response_bytes,
             "disclaimer": DISCLAIMER,
             "offline_engine": {
-                "formats": [".XEF", ".ZEF", ".XSY", ".XVM", ".XFM", ".XDD", ".XDB", ".XST", ".XBD", ".XLD", ".XIL", ".XSC", ".XTB"],
+                "formats": EXCHANGE_WRITE_EXTS.iter().map(|e| format!(".{}", e.to_uppercase())).collect::<Vec<_>>(),
                 "requires_control_expert": false,
                 "cache": { "entries": cached_files, "hits": cache_hits, "misses": cache_misses }
             },
@@ -94,7 +95,7 @@ impl Server {
             "resource_templates": resource_templates,
             "prompts": prompt_names,
             "lifecycle": {
-                "com_runtime_started": self.runtime.is_some(),
+                "com_runtime_started": self.session.runtime.is_some(),
                 "atomic_session_start": true,
                 "application_gate": true,
                 "application_ready": runtime_status.as_ref().map(|s| s["application_ready"].clone()).unwrap_or(json!(false)),
@@ -105,11 +106,11 @@ impl Server {
                 "slow_call_after_ms": runtime_status.as_ref().map(|s| s["slow_call_after_ms"].clone()).unwrap_or(json!(null))
             },
             "supported_versions": Profile::supported_versions(),
-            "selected_version": self.catalog.profile.version,
+            "selected_version": self.session.catalog.profile.version,
             "profile_match": self.profile_match,
-            "catalog": self.catalog.document["summary"],
+            "catalog": self.session.catalog.document["summary"],
             "execution_policy": execution_policy,
-            "path_policy": self.path_policy.snapshot(),
+            "path_policy": self.session.path_policy.snapshot(),
             "dispatch_operations": callable,
             "limitations": [
                 "Does not implement COM event subscriptions or calls to vtable interfaces without IDispatch.",
@@ -135,7 +136,7 @@ impl Server {
             Ok(v) => v,
             Err(e) => return self.result(Err(e)),
         };
-        self.result(Ok(self.catalog.list_section(
+        self.result(Ok(self.session.catalog.list_section(
             p.section.key(),
             &p.query,
             p.offset,
@@ -171,6 +172,7 @@ impl Server {
             limit,
         };
         self.result(Ok(self
+            .session
             .catalog
             .search_with_options(&opts, self.execution_policy)))
     }
@@ -180,16 +182,17 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn ce_api_describe(&self, Parameters(p): Parameters<Id>) -> CallToolResult {
-        self.result(self.catalog.operation(&p.id).map(|op| {
+        self.result(self.session.catalog.operation(&p.id).map(|op| {
             let policy_info = self
+                .session
                 .runtime
                 .as_ref()
                 .map(|r| r.operation_policy(op))
                 .unwrap_or_else(|| self.execution_policy.describe(op));
             json!({
                 "contract": op.original.as_ref(),
-                "invocable": self.catalog.invocation_reason(op).is_none(),
-                "limitation": self.catalog.invocation_reason(op),
+                "invocable": self.session.catalog.invocation_reason(op).is_none(),
+                "limitation": self.session.catalog.invocation_reason(op),
                 "execution_policy": policy_info
             })
         }))
@@ -200,7 +203,12 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn ce_interface_describe(&self, Parameters(p): Parameters<Id>) -> CallToolResult {
-        self.result(self.catalog.interface(&p.id).map(|i| (*i.original).clone()))
+        self.result(
+            self.session
+                .catalog
+                .interface(&p.id)
+                .map(|i| (*i.original).clone()),
+        )
     }
 
     #[rmcp::tool(
@@ -208,12 +216,19 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn ce_enum_describe(&self, Parameters(p): Parameters<Id>) -> CallToolResult {
-        self.result(self.catalog.enums.get(&p.id).cloned().ok_or_else(|| {
-            let sug = format_suggestions(&p.id, self.catalog.enums.keys());
-            Error::from_code(
-                ErrorCode::EnumNotFound,
-                format!("Unknown enumeration: {}{sug}", p.id),
-            )
-        }))
+        self.result(
+            self.session
+                .catalog
+                .enums
+                .get(&p.id)
+                .cloned()
+                .ok_or_else(|| {
+                    let sug = format_suggestions(&p.id, self.session.catalog.enums.keys());
+                    Error::new(
+                        ErrorCode::EnumNotFound,
+                        format!("Unknown enumeration: {}{sug}", p.id),
+                    )
+                }),
+        )
     }
 }

@@ -1,5 +1,6 @@
 //! Regression tests for XML/XEF/ZEF edit integrity, encoding, repack safety, rename accuracy and CSV import.
 
+use controlexpert_com_mcp::xef::xml::normalize_prolog_to_utf8;
 use controlexpert_com_mcp::xef::{
     edit::{
         BatchStep, DdtEditOp, DdtFieldInput, ScreenEditOp, SectionEditOp, VariableEditOp,
@@ -7,8 +8,8 @@ use controlexpert_com_mcp::xef::{
         export_variables_csv, parse_variables_csv, run_batch, write_exchange_atomic,
     },
     parse::{
-        decode_screen_object_desc, decode_xml_bytes, load_xml_from_path_with_limit,
-        normalize_xml_prolog_to_utf8, parse_file, parse_xml,
+        decode_screen_object_desc, decode_xml_bytes, load_xml_from_path_with_limit, parse_file,
+        parse_xml,
     },
 };
 use std::collections::BTreeMap;
@@ -540,7 +541,7 @@ fn zef_repack_preserves_binary_dtm_entries_byte_for_byte() {
     let mut seen = Vec::new();
     for i in 0..archive.len() {
         let mut e = archive.by_index(i).unwrap();
-        let name = e.name().to_owned();
+        let name = e.name().unwrap().into_owned();
         let mut data = Vec::new();
         e.read_to_end(&mut data).unwrap();
         match name.as_str() {
@@ -657,9 +658,9 @@ fn utf16_decoding_and_malformed_input() {
 
 #[test]
 fn prolog_encoding_is_rewritten_to_utf8() {
-    let v = normalize_xml_prolog_to_utf8("<?xml version=\"1.0\" encoding=\"windows-1252\"?><a/>");
+    let v = normalize_prolog_to_utf8("<?xml version=\"1.0\" encoding=\"windows-1252\"?><a/>");
     assert_eq!(v, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a/>");
-    let v = normalize_xml_prolog_to_utf8(
+    let v = normalize_prolog_to_utf8(
         "\u{feff}<?xml version='1.0' encoding = 'UTF-16' standalone='yes'?>\n<a/>",
     );
     assert_eq!(
@@ -667,11 +668,11 @@ fn prolog_encoding_is_rewritten_to_utf8() {
         "<?xml version='1.0' encoding = 'UTF-8' standalone='yes'?>\n<a/>"
     );
     let same = "<?xml version=\"1.0\" encoding=\"utf-8\"?><a/>";
-    assert_eq!(normalize_xml_prolog_to_utf8(same), same);
+    assert_eq!(normalize_prolog_to_utf8(same), same);
     let none = "<?xml version=\"1.0\"?><a encoding=\"x\"/>";
-    assert_eq!(normalize_xml_prolog_to_utf8(none), none);
+    assert_eq!(normalize_prolog_to_utf8(none), none);
     assert_eq!(
-        normalize_xml_prolog_to_utf8("<a encoding=\"x\"/>"),
+        normalize_prolog_to_utf8("<a encoding=\"x\"/>"),
         "<a encoding=\"x\"/>"
     );
 }

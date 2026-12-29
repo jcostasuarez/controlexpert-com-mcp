@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,12 @@ END_IF;
   </IOScreen>
 </FEFExchangeFile>
 """
+
+
+def rmcp_version():
+    """Version pinned in Cargo.toml, the single source for the SDK version."""
+    manifest = (Path(__file__).resolve().parent.parent / 'Cargo.toml').read_text(encoding='utf-8')
+    return re.search(r'rmcp = \{ version = "=([\d.]+)"', manifest).group(1)
 
 
 def _finish_child(proc, t_out, t_err, err_buf, label, wait_timeout=30, kill_on_timeout=True):
@@ -323,14 +330,14 @@ def main():
         assert lint_snip['result']['errors'] == 0, lint_snip
         checks.append('43 tools, 3 MCP resources, 5 MCP prompts and offline ST lint')
         info = call('ce_info')
-        assert info['sdk'] == 'RMCP 3.12.0' and info['selected_version'] == '15.1', info
+        assert info['sdk'] == f'RMCP {rmcp_version()}' and info['selected_version'] == '15.1', info
         assert info['profile'] == 'full' and info['exposed_tools'] == 43, info
         assert info['catalog']['functions_and_accessors'] == 1277
         assert 'Schneider' in info['disclaimer']
         for capability in ['allow_build', 'allow_plc_connection', 'allow_plc_write', 'allow_security_admin', 'allow_private_apis']:
             assert info['execution_policy'][capability] is False, info['execution_policy']
         assert info['execution_policy']['headless_start_required'] is True
-        checks.append('initialize, discovery and RMCP 3.12.0 metadata')
+        checks.append('initialize, discovery and RMCP version metadata')
         status = call('ce_runtime_status')
         assert status['accepting_requests'] and status['worker_running']
         assert status['queued_operations'] == 0 and status['active_operation'] is None, status

@@ -1,5 +1,5 @@
 //! Add future versions here, without changing MCP or the COM transport.
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::sync::OnceLock;
@@ -56,6 +56,15 @@ pub struct ComQuirks {
     pub app_project_get_op: &'static str,
     /// Catalog operation ID for reading the selected target (PLC vs simulator).
     pub app_select_target_get_op: &'static str,
+    /// Catalog operation ID telling whether the application is online.
+    pub app_is_connected_get_op: &'static str,
+    /// Catalog operation ID for reading the address used to reach the simulator.
+    pub app_simulator_address_get_op: &'static str,
+    /// Parameter names of the simulator address and driver setters.
+    pub simulator_address_param: &'static str,
+    pub simulator_driver_param: &'static str,
+    /// Driver that reaches the simulator of this computer.
+    pub simulator_driver: &'static str,
     /// Catalog operation ID for closing a target connection.
     pub app_target_connection_close_op: &'static str,
     /// Catalog operation ID for starting the read-only HMI viewer.
@@ -145,7 +154,7 @@ impl Profile {
             .find(|profile| profile.version == version)
             .ok_or_else(|| {
                 Error::new(
-                    "unsupported_version",
+                    ErrorCode::UnsupportedVersion,
                     format!(
                         "Version {version} is not supported. Available versions: {}",
                         Self::supported_versions().join(", ")

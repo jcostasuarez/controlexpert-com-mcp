@@ -1,7 +1,9 @@
 //! Pure-Rust parser for Control Expert `.XEF`, `.ZEF`, `.XFM`, `.XSY`, `.XVM`, `.XDD`, `.XDB`, `.XST`, `.XBD`, `.XLD`, `.XTB`.
 
 use super::model::*;
-use crate::error::{Error, Result};
+pub use super::screen::decode_screen_object_desc;
+use super::screen::screen_defs;
+use crate::error::{Error, ErrorCode, Result};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -35,13 +37,13 @@ fn format_byte_limit(limit: u64) -> String {
 pub fn load_xml_from_path_with_limit(path: &Path, limit: u64) -> Result<LoadedXml> {
     if !path.is_file() {
         return Err(Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("File does not exist: {}", path.display()),
         ));
     }
     let read_err = |e: std::io::Error| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not read {}: {e}", path.display()),
         )
     };
@@ -66,7 +68,7 @@ pub fn load_xml_from_path_with_limit(path: &Path, limit: u64) -> Result<LoadedXm
         .map_err(read_err)?;
     if bytes.len() as u64 > limit {
         return Err(Error::new(
-            "file_too_large",
+            ErrorCode::FileTooLarge,
             format!(
                 "{} exceeds the {} XML size limit",
                 path.display(),
@@ -92,7 +94,7 @@ pub fn validate_zef_entry_name(name: &str) -> Result<()> {
         || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic());
     if absolute || normalized.split('/').any(|c| c == "..") || normalized.contains('\0') {
         return Err(Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             format!("Unsafe entry path `{name}` inside .ZEF archive (absolute or `..` component)"),
         ));
     }
@@ -102,7 +104,7 @@ pub fn validate_zef_entry_name(name: &str) -> Result<()> {
 fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Result<LoadedXml> {
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| {
         Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             format!("Could not open .ZEF archive {}: {e}", path.display()),
         )
     })?;
@@ -113,11 +115,22 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).map_err(|e| {
             Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 format!("Corrupt .ZEF entry #{i} in {}: {e}", path.display()),
             )
         })?;
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::InvalidXef,
+                    format!(
+                        "Could not read the name of entry #{i} in {}: {e}",
+                        path.display()
+                    ),
+                )
+            })?
+            .into_owned();
         validate_zef_entry_name(&name)?;
         if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
             continue;
@@ -134,14 +147,14 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
 
     let Some((xml_index, xml_name)) = xml_entry else {
         return Err(Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             format!("No .xef entry found inside .ZEF archive {}", path.display()),
         ));
     };
 
     let too_large = || {
         Error::new(
-            "file_too_large",
+            ErrorCode::FileTooLarge,
             format!(
                 "{xml_name} inside {} exceeds the {} decompressed XML limit (possible zip bomb)",
                 path.display(),
@@ -151,7 +164,7 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
     };
     let entry = archive.by_index(xml_index).map_err(|e| {
         Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             format!("Could not read {xml_name} from {}: {e}", path.display()),
         )
     })?;
@@ -164,7 +177,7 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
         .read_to_end(&mut xml_bytes)
         .map_err(|e| {
             Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 format!("Failed reading {xml_name} from {}: {e}", path.display()),
             )
         })?;
@@ -202,7 +215,7 @@ fn decode_win1252(bytes: &[u8]) -> String {
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
     if !bytes.len().is_multiple_of(2) {
         return Err(Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             "Malformed UTF-16 XML: odd number of bytes",
         ));
     }
@@ -217,7 +230,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
         .collect::<std::result::Result<String, _>>()
         .map_err(|e| {
             Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 format!("Malformed UTF-16 XML: invalid surrogate ({e})"),
             )
         })
@@ -226,9 +239,12 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
 /// Decodes UTF-8 (with optional BOM), UTF-16LE/BE (BOM or `<` sniffing), or Windows-1252 fallback.
 pub fn decode_xml_bytes(bytes: &[u8]) -> Result<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return std::str::from_utf8(rest)
-            .map(str::to_owned)
-            .map_err(|e| Error::new("invalid_xef", format!("Malformed UTF-8 XML after BOM: {e}")));
+        return std::str::from_utf8(rest).map(str::to_owned).map_err(|e| {
+            Error::new(
+                ErrorCode::InvalidXef,
+                format!("Malformed UTF-8 XML after BOM: {e}"),
+            )
+        });
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return decode_utf16(rest, true);
@@ -250,52 +266,6 @@ pub fn decode_xml_bytes(bytes: &[u8]) -> Result<String> {
     }
 }
 
-/// Rewrites a non-UTF-8 `encoding="..."` pseudo-attribute of the XML declaration to `UTF-8`,
-/// so text that has been decoded to a Rust `String` can be written back as UTF-8 bytes.
-pub fn normalize_xml_prolog_to_utf8(xml: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-    let body = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-    let lead_ws = body.len() - body.trim_start().len();
-    let trimmed = &body[lead_ws..];
-    if !trimmed.starts_with("<?xml") {
-        return Cow::Borrowed(body);
-    }
-    let Some(decl_len) = trimmed.find("?>") else {
-        return Cow::Borrowed(body);
-    };
-    let decl = &trimmed[..decl_len];
-    let Some(enc_pos) = decl.find("encoding") else {
-        return Cow::Borrowed(body);
-    };
-    let after = &decl[enc_pos + "encoding".len()..];
-    let after_trim = after.trim_start();
-    let Some(after_eq) = after_trim.strip_prefix('=') else {
-        return Cow::Borrowed(body);
-    };
-    let after_eq_trim = after_eq.trim_start();
-    let Some(quote) = after_eq_trim
-        .chars()
-        .next()
-        .filter(|c| *c == '"' || *c == '\'')
-    else {
-        return Cow::Borrowed(body);
-    };
-    let value_rest = &after_eq_trim[1..];
-    let Some(value_len) = value_rest.find(quote) else {
-        return Cow::Borrowed(body);
-    };
-    let value = &value_rest[..value_len];
-    if value.eq_ignore_ascii_case("utf-8") {
-        return Cow::Borrowed(body);
-    }
-    // Absolute offset of the value inside `body`.
-    let value_start = value_rest.as_ptr() as usize - body.as_ptr() as usize;
-    let mut out = String::with_capacity(body.len());
-    out.push_str(&body[..value_start]);
-    out.push_str("UTF-8");
-    out.push_str(&body[value_start + value_len..]);
-    Cow::Owned(out)
-}
 pub fn parse_file(path: &Path) -> Result<ProjectDoc> {
     let loaded = load_xml_from_path(path)?;
     let mut doc = parse_xml(&loaded.xml)?;
@@ -308,7 +278,7 @@ pub fn parse_file(path: &Path) -> Result<ProjectDoc> {
 pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
     let text = raw_xml.strip_prefix('\u{feff}').unwrap_or(raw_xml);
     let xml_doc = roxmltree::Document::parse(text)
-        .map_err(|e| Error::new("invalid_xef", format!("XML parse error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML parse error: {e}")))?;
     let root = xml_doc.root_element();
     let root_tag = root.tag_name().name().to_owned();
 
@@ -387,7 +357,15 @@ pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
                     }
                 }
             }
-            "IOConf" => parse_io_conf(child, &mut proj.hardware),
+            "IOConf" => {
+                parse_io_conf(child, &mut proj.hardware);
+                proj.hardware.device_ddts.extend(
+                    child
+                        .descendants()
+                        .filter(|n| n.tag_name().name() == "deviceDDT")
+                        .filter_map(|n| opt_attr(n, "implInstName")),
+                );
+            }
             "comm" => parse_comm(child, &mut proj.hardware),
             "logicConf" => parse_logic_conf(child, &mut proj),
             "dataBlock" => {
@@ -403,7 +381,7 @@ pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
             "SFCProgram" => proj.sections.push(parse_sfc_program(child)),
             "LL984Program" => proj.sections.push(parse_ll984_program(child)),
             "animationTable" => proj.animation_tables.push(parse_anim_table(child)),
-            "IOScreen" => parse_io_screen(child, &mut proj.screens),
+            "IOScreen" => proj.screens.extend(screen_defs(child)),
             "settings" => parse_settings(child, &mut proj.settings),
             _ => {}
         }
@@ -427,7 +405,7 @@ fn opt_attr(node: roxmltree::Node, name: &str) -> Option<String> {
 
 /// Concatenates every direct text/CDATA child of `node` (roxmltree's `Node::text()` only returns
 /// the first one, which truncates content after an XML comment or processing instruction).
-fn element_text(node: roxmltree::Node) -> Option<String> {
+pub(super) fn element_text(node: roxmltree::Node) -> Option<String> {
     let mut out: Option<String> = None;
     for t in node.children().filter(|c| c.is_text()) {
         out.get_or_insert_with(String::new)
@@ -451,6 +429,7 @@ fn parse_variable(node: roxmltree::Node) -> Variable {
         initial_value: None,
         attributes: BTreeMap::new(),
         element_inits: BTreeMap::new(),
+        element_aliases: BTreeMap::new(),
     };
     for child in elements(node) {
         match child.tag_name().name() {
@@ -464,7 +443,12 @@ fn parse_variable(node: roxmltree::Node) -> Variable {
                 var.initial_value = child.attribute("value").map(str::to_owned);
             }
             "instanceElementDesc" => {
-                collect_instance_inits(child, "", &mut var.element_inits);
+                collect_instance_elements(
+                    child,
+                    "",
+                    &mut var.element_inits,
+                    &mut var.element_aliases,
+                );
             }
             _ => {}
         }
@@ -472,7 +456,12 @@ fn parse_variable(node: roxmltree::Node) -> Variable {
     var
 }
 
-fn collect_instance_inits(node: roxmltree::Node, prefix: &str, out: &mut BTreeMap<String, String>) {
+fn collect_instance_elements(
+    node: roxmltree::Node,
+    prefix: &str,
+    inits: &mut BTreeMap<String, String>,
+    aliases: &mut BTreeMap<String, String>,
+) {
     let name = node.attribute("name").unwrap_or_default();
     let full = if prefix.is_empty() {
         name.to_owned()
@@ -485,10 +474,19 @@ fn collect_instance_inits(node: roxmltree::Node, prefix: &str, out: &mut BTreeMa
         match child.tag_name().name() {
             "value" => {
                 if let Some(t) = element_text(child) {
-                    out.insert(full.clone(), t);
+                    inits.insert(full.clone(), t);
                 }
             }
-            "instanceElementDesc" => collect_instance_inits(child, &full, out),
+            "attribute"
+                if child
+                    .attribute("name")
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Alias")) =>
+            {
+                if let Some(alias) = opt_attr(child, "value") {
+                    aliases.insert(full.clone(), alias);
+                }
+            }
+            "instanceElementDesc" => collect_instance_elements(child, &full, inits, aliases),
             _ => {}
         }
     }
@@ -712,15 +710,7 @@ fn parse_sfc_program(node: roxmltree::Node) -> SectionDef {
     for child in elements(node) {
         match child.tag_name().name() {
             "crypted" => sec.body.encrypted = true,
-            "chartSource" | "macroSource" => {
-                for desc in child.descendants().filter(|n| n.is_element()) {
-                    if desc.tag_name().name() == "step"
-                        && let Some(step_name) = opt_attr(desc, "stepName")
-                    {
-                        sec.body.sfc_steps.push(step_name);
-                    }
-                }
-            }
+            "chartSource" | "macroSource" => parse_sfc_chart(child, &mut sec.body),
             "actionSource" | "transitionSource" => {
                 let kind = if child.tag_name().name() == "actionSource" {
                     "action"
@@ -742,6 +732,81 @@ fn parse_sfc_program(node: roxmltree::Node) -> SectionDef {
         }
     }
     sec
+}
+
+fn parse_sfc_chart(chart: roxmltree::Node, body: &mut SectionBody) {
+    for node in chart.descendants().filter(|n| n.is_element()) {
+        match node.tag_name().name() {
+            "step" => {
+                let step = node.attribute("stepName").unwrap_or_default();
+                if !step.is_empty() {
+                    body.sfc_steps.push(step.to_owned());
+                }
+                if let Some(variable) = child_name(node, "varName") {
+                    body.sfc_step_times.push(SfcStepTimes {
+                        step: step.to_owned(),
+                        variable,
+                    });
+                }
+                for action in elements(node).filter(|n| n.tag_name().name() == "action") {
+                    let (kind, name) = elements(action)
+                        .find(|n| n.tag_name().name() == "actionName")
+                        .and_then(sfc_operand)
+                        .unwrap_or_default();
+                    body.sfc_actions.push(SfcStepAction {
+                        step: step.to_owned(),
+                        qualifier: action.attribute("qualifier").unwrap_or_default().to_owned(),
+                        kind,
+                        name,
+                        time: elements(action)
+                            .find(|n| n.tag_name().name() == "tValue")
+                            .and_then(|t| child_name(t, "tVariable")),
+                    });
+                }
+            }
+            "transition" => {
+                let condition =
+                    elements(node).find(|n| n.tag_name().name() == "transitionCondition");
+                let (kind, name) = match condition.and_then(sfc_operand) {
+                    Some((kind, name)) => (kind, Some(name)),
+                    None => ("none".to_owned(), None),
+                };
+                body.sfc_transitions.push(SfcTransition {
+                    kind,
+                    condition: name,
+                    inverted: condition
+                        .and_then(|c| c.attribute("invertLogic"))
+                        .is_some_and(|v| v == "true" || v == "1"),
+                    comment: child_text(node, "comment"),
+                });
+            }
+            "jumpSFC" => {
+                if let Some(target) = opt_attr(node, "stepName") {
+                    body.sfc_jumps.push(target);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Trimmed text of the child `tag`; `None` when missing or empty.
+fn child_name(node: roxmltree::Node, tag: &str) -> Option<String> {
+    child_text(node, tag)
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+
+/// Kind and text of the operand inside `<actionName>` or `<transitionCondition>`.
+fn sfc_operand(node: roxmltree::Node) -> Option<(String, String)> {
+    [
+        ("variableName", "variable"),
+        ("sectionName", "section"),
+        ("boolLiteral", "literal"),
+        ("directAddress", "address"),
+    ]
+    .into_iter()
+    .find_map(|(tag, kind)| child_name(node, tag).map(|name| (kind.to_owned(), name)))
 }
 
 fn parse_ll984_program(node: roxmltree::Node) -> SectionDef {
@@ -1099,152 +1164,6 @@ fn parse_comm(node: roxmltree::Node, hw: &mut HardwareInfo) {
         }
     }
 }
-
-fn parse_io_screen(node: roxmltree::Node, screens: &mut Vec<ScreenDef>) {
-    for child in elements(node) {
-        match child.tag_name().name() {
-            "screen" => screens.push(parse_screen_node(child, None)),
-            "family" => {
-                let fam = child.attribute("name").unwrap_or_default();
-                for s in elements(child) {
-                    if s.tag_name().name() == "screen" {
-                        screens.push(parse_screen_node(s, Some(fam)));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn parse_screen_node(node: roxmltree::Node, family: Option<&str>) -> ScreenDef {
-    let mut screen = ScreenDef {
-        name: node.attribute("name").unwrap_or_default().to_owned(),
-        family: family.map(str::to_owned),
-        fm_id: opt_attr(node, "FMId"),
-        width: node.attribute("screenX").and_then(|v| v.parse().ok()),
-        height: node.attribute("screenY").and_then(|v| v.parse().ok()),
-        bk_color: node.attribute("BKColor").and_then(|v| v.parse().ok()),
-        val_screen: node.attribute("valScreen").and_then(|v| v.parse().ok()),
-        comment: child_text(node, "comment"),
-        objects: Vec::new(),
-    };
-
-    for child in elements(node) {
-        if child.tag_name().name() != "object" {
-            continue;
-        }
-        let object_id = child.attribute("objectID").unwrap_or_default().to_owned();
-        let description = child
-            .attribute("description")
-            .unwrap_or_default()
-            .to_owned();
-        let decoded = decode_screen_object_desc(&description);
-        let mut links = Vec::new();
-        for link in elements(child) {
-            let role = link.tag_name().name();
-            if matches!(role, "varAnim" | "varPilot") {
-                links.push(ScreenVarLink {
-                    role: role.to_owned(),
-                    name: link.attribute("name").unwrap_or_default().to_owned(),
-                    type_name: link.attribute("typeName").unwrap_or_default().to_owned(),
-                    description: opt_attr(link, "description"),
-                });
-            }
-        }
-        let idx = screen.objects.len();
-        screen.objects.push(ScreenObject {
-            index: idx,
-            kind: classify_screen_object_id(&object_id).to_owned(),
-            object_id,
-            description,
-            x: decoded.x,
-            y: decoded.y,
-            width: decoded.width,
-            height: decoded.height,
-            texts: decoded.texts,
-            links,
-        });
-    }
-    screen
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct DecodedScreenObject {
-    pub x: Option<i32>,
-    pub y: Option<i32>,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-    pub texts: Vec<String>,
-}
-
-/// Decodes Control Expert `<object description="..."/>` proprietary string format.
-/// Typically starts with integer coordinates (`x1 y1 x2 y2 ...`) and puts caption/texts between `|` separators.
-pub fn decode_screen_object_desc(desc: &str) -> DecodedScreenObject {
-    let mut parts = desc.split('|');
-    let head = parts.next().unwrap_or("");
-    let nums: Vec<i32> = head
-        .split_whitespace()
-        .take(6)
-        .filter_map(|t| t.parse::<i32>().ok())
-        .collect();
-
-    let (x, y, w, h) = if nums.len() >= 4 {
-        // `x1 y1 x2 y2`: corner coordinates. Horizontal/vertical lines have a zero extent and
-        // reversed corners are normalised; subtraction saturates to avoid overflow on corrupt input.
-        let (x1, y1, x2, y2) = (nums[0], nums[1], nums[2], nums[3]);
-        (
-            Some(x1.min(x2)),
-            Some(y1.min(y2)),
-            Some(x2.saturating_sub(x1).saturating_abs()),
-            Some(y2.saturating_sub(y1).saturating_abs()),
-        )
-    } else {
-        (None, None, None, None)
-    };
-
-    let texts: Vec<String> = parts
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && !s
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '-' || c == ' ')
-        })
-        .map(str::to_owned)
-        .collect();
-
-    DecodedScreenObject {
-        x,
-        y,
-        width: w,
-        height: h,
-        texts,
-    }
-}
-
-fn classify_screen_object_id(id: &str) -> &'static str {
-    match id {
-        "0" => "line",
-        "1" => "rectangle",
-        "2" => "rounded_rectangle",
-        "3" => "ellipse",
-        "4" => "polygon",
-        "5" => "polyline",
-        "6" => "arc",
-        "7" => "text",
-        "8" => "bitmap",
-        "9" => "button",
-        "10" => "numeric_display",
-        "11" => "bargraph",
-        "12" => "trend",
-        "13" => "message_list",
-        "14" => "group",
-        "15" => "lamp",
-        _ => "widget",
-    }
-}
-
 fn parse_settings(node: roxmltree::Node, out: &mut BTreeMap<String, String>) {
     for desc in node.descendants().filter(|n| n.is_element()) {
         if let (Some(name), Some(val)) = (

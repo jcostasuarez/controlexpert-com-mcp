@@ -383,7 +383,23 @@ pub fn is_iec_keyword(name: &str) -> bool {
     IEC_KEYWORDS.contains(&up.as_str())
 }
 
+/// Longest name Control Expert accepts for variables, types, fields and sections.
+pub const MAX_IDENTIFIER_LEN: usize = 32;
+
+/// Explains an over-long name; empty when the length is fine.
+pub fn length_note(name: &str) -> String {
+    let len = name.chars().count();
+    if len > MAX_IDENTIFIER_LEN {
+        format!(": it has {len} characters and Control Expert allows {MAX_IDENTIFIER_LEN}")
+    } else {
+        String::new()
+    }
+}
+
 pub fn is_valid_iec_identifier(name: &str) -> bool {
+    if name.chars().count() > MAX_IDENTIFIER_LEN {
+        return false;
+    }
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;

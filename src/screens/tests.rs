@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::Server;
 
 const HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <FMExchangeFile>
@@ -43,7 +44,7 @@ fn parses_module_export_with_screens_objects_and_variables() {
         }]
     );
     assert!(xfm.foreign.is_empty());
-    let [screen] = xfm.screens.as_slice() else {
+    let [screen] = xfm.content.screens.as_slice() else {
         panic!("one screen expected")
     };
     assert_eq!(screen.name(), "Pantalla");
@@ -104,8 +105,8 @@ fn rejects_non_xfm_documents_and_records_unknown_screen_children_as_foreign() {
     let odd =
         module_xfm(&SCREEN.replace("<object objectID=\"2\"", "<shape/><object objectID=\"2\""));
     let parsed = Xfm::parse(&odd).unwrap();
-    assert_eq!(parsed.screens.len(), 1);
-    assert_eq!(parsed.screens[0].objects.len(), 4);
+    assert_eq!(parsed.content.screens.len(), 1);
+    assert_eq!(parsed.content.screens[0].objects.len(), 4);
     assert_eq!(parsed.foreign, vec!["IOScreen/screen[Pantalla]/shape"]);
     assert_eq!(
         check_screens_only(&parsed, "HMI_SCREENS").unwrap_err().code,
@@ -208,13 +209,15 @@ fn decodes_utf16_le_utf16_be_and_windows_1252_xfm_files() {
     let le_path = dir.join("utf16le.XFM");
     std::fs::write(&le_path, &utf16_le).unwrap();
     let parsed_le = Xfm::read(&le_path).unwrap();
-    assert_eq!(parsed_le.screens[0].name(), "Pantalla");
+    assert_eq!(parsed_le.content.screens[0].name(), "Pantalla");
 
     // UTF-16 LE without BOM
     let le_nobom_path = dir.join("utf16le_nobom.XFM");
     std::fs::write(&le_nobom_path, &utf16_le[2..]).unwrap();
     assert_eq!(
-        Xfm::read(&le_nobom_path).unwrap().screens[0].objects.len(),
+        Xfm::read(&le_nobom_path).unwrap().content.screens[0]
+            .objects
+            .len(),
         4
     );
 
@@ -225,7 +228,10 @@ fn decodes_utf16_le_utf16_be_and_windows_1252_xfm_files() {
     }
     let be_path = dir.join("utf16be.XFM");
     std::fs::write(&be_path, &utf16_be).unwrap();
-    assert_eq!(Xfm::read(&be_path).unwrap().screens[0].name(), "Pantalla");
+    assert_eq!(
+        Xfm::read(&be_path).unwrap().content.screens[0].name(),
+        "Pantalla"
+    );
 
     // Windows-1252 with non-UTF-8 bytes (0xF3 = ó, 0x80 = €)
     let ascii_xml =
@@ -242,7 +248,7 @@ fn decodes_utf16_le_utf16_be_and_windows_1252_xfm_files() {
     std::fs::write(&cp_path, &cp1252).unwrap();
     let parsed_cp = Xfm::read(&cp_path).unwrap();
     assert!(
-        parsed_cp.screens[0].objects[1]
+        parsed_cp.content.screens[0].objects[1]
             .description
             .contains("módulo €")
     );
@@ -270,11 +276,11 @@ async fn case_insensitive_and_canonical_backup_collision_is_rejected() {
         let mock = crate::runtime::Runtime::start_mock(|_| {
             panic!("COM must never be invoked when backup_path collides with file_path")
         });
-        let initial = server.runtime.replace(mock);
+        let initial = server.session.runtime.replace(mock);
         initial.unwrap().shutdown().await.unwrap();
 
         let err = import(
-            &server,
+            &server.session,
             ScreensImport {
                 handle: "app:1".into(),
                 project: None,
@@ -289,7 +295,14 @@ async fn case_insensitive_and_canonical_backup_collision_is_rejected() {
         .unwrap_err();
         assert_eq!(err.code, "invalid_arguments");
         assert!(err.message.contains("backup_path"));
-        server.runtime.as_ref().unwrap().shutdown().await.unwrap();
+        server
+            .session
+            .runtime
+            .as_ref()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -300,7 +313,7 @@ async fn mock_server(
 ) -> Server {
     let mut server = Server::new("15.1").unwrap();
     let mock = crate::runtime::Runtime::start_mock(handler);
-    let initial = server.runtime.replace(mock);
+    let initial = server.session.runtime.replace(mock);
     initial.unwrap().shutdown().await.unwrap();
     server
 }
@@ -358,7 +371,10 @@ async fn replace_deletes_partial_remnant_before_restoring_backup_and_releases_ha
                 IMPORT => {
                     let file = arguments["FileNameToImport"].as_str().unwrap();
                     if file.ends_with("incoming.XFM") {
-                        Err(Error::new("com_error", "Simulated mid-import failure"))
+                        Err(Error::new(
+                            ErrorCode::ComError,
+                            "Simulated mid-import failure",
+                        ))
                     } else {
                         Ok(json!({"return": null, "outputs": {}}))
                     }
@@ -375,7 +391,7 @@ async fn replace_deletes_partial_remnant_before_restoring_backup_and_releases_ha
     .await;
 
     let err = import(
-        &server,
+        &server.session,
         ScreensImport {
             handle: "app:1".into(),
             project: None,
@@ -425,7 +441,14 @@ async fn replace_deletes_partial_remnant_before_restoring_backup_and_releases_ha
         vec!["mod:partial", "prog:1", "mod:orig", "mods:1", "proj:1"]
     );
 
-    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
+    server
+        .session
+        .runtime
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -478,7 +501,7 @@ async fn replace_wraps_post_import_errors_and_uses_unique_temp_verify_file() {
             SECTIONS => Ok(json!({"return": null, "outputs": {}})),
             OBJECTS => Ok(json!({"return": [], "outputs": {}})),
             DELETE | IMPORT => Ok(json!({"return": null, "outputs": {}})),
-            SAVE => Err(Error::new("com_error", "Disk full during Save")),
+            SAVE => Err(Error::new(ErrorCode::ComError, "Disk full during Save")),
             other => panic!("unexpected COM call: {other}"),
         },
         Action::Release { handle } => Ok(json!({"released": handle})),
@@ -487,7 +510,7 @@ async fn replace_wraps_post_import_errors_and_uses_unique_temp_verify_file() {
     .await;
 
     let err = import(
-        &server,
+        &server.session,
         ScreensImport {
             handle: "app:1".into(),
             project: None,
@@ -519,6 +542,13 @@ async fn replace_wraps_post_import_errors_and_uses_unique_temp_verify_file() {
         "input file mod.verify.XFM must never be overwritten or deleted"
     );
 
-    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
+    server
+        .session
+        .runtime
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

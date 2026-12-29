@@ -1,8 +1,8 @@
 //! Operator screen inspection/rendering (offline) and COM screen export/import tools.
 
 use crate::{
-    config::write_file_checked,
     error::{Error, ErrorCode},
+    files::write_file_checked,
     screens::{self, ScreensExport, ScreensImport},
     server::Server,
     server_params::{ScreensInspectParams, ScreensRenderParams},
@@ -30,7 +30,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ScreensInspectParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_screens_inspect", move |_| {
                 let limit = parse_limit(p.limit, 50, 200)?;
@@ -62,8 +62,8 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ScreensRenderParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
-        let path_policy = self.path_policy.clone();
+        let cache = self.session.xef_cache.clone();
+        let path_policy = self.session.path_policy.clone();
         let outcome = run_blocking_with_ctx(
             &self.blocking_sem,
             &ctx,
@@ -81,7 +81,7 @@ impl Server {
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
                 check_cancelled(&cancel)?;
                 if doc.screens.is_empty() {
-                    return Err(Error::from_code(
+                    return Err(Error::new(
                         ErrorCode::ScreenNotFound,
                         "No <IOScreen> operator screens found in this file",
                     ));
@@ -95,7 +95,7 @@ impl Server {
                             let names: Vec<&str> =
                                 doc.screens.iter().map(|s| s.name.as_str()).collect();
                             let sug = format_suggestions(name, names);
-                            Error::from_code(
+                            Error::new(
                                 ErrorCode::ScreenNotFound,
                                 format!("Operator screen `{name}` not found{sug}"),
                             )
@@ -160,7 +160,9 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ScreensExport>,
     ) -> CallToolResult {
-        self.result(run_async_with_ctx(&ctx, "ce_screens_export", screens::export(self, p)).await)
+        self.result(
+            run_async_with_ctx(&ctx, "ce_screens_export", screens::export(&self.session, p)).await,
+        )
     }
 
     #[rmcp::tool(
@@ -176,9 +178,15 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ScreensImport>,
     ) -> CallToolResult {
-        if let Err(e) = self.path_policy.require_writable("ce_screens_import") {
+        if let Err(e) = self
+            .session
+            .path_policy
+            .require_writable("ce_screens_import")
+        {
             return self.result(Err(e));
         }
-        self.result(run_async_with_ctx(&ctx, "ce_screens_import", screens::import(self, p)).await)
+        self.result(
+            run_async_with_ctx(&ctx, "ce_screens_import", screens::import(&self.session, p)).await,
+        )
     }
 }

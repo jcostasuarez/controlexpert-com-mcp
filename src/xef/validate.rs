@@ -1,8 +1,9 @@
 //! Fast offline pre-build static validator for Control Expert `.XEF`/`.ZEF`/`.XSY`/`.XFM` files,
 //! with topological address overlap detection, ST lint integration, validation diff, and SARIF 2.1.0 output.
 
-use super::model::{DdtDef, ProjectDoc, SectionBody, SfcPart};
-use super::st_lint::{is_builtin_type, is_valid_iec_identifier, lint_st};
+use super::model::{DdtDef, ProjectDoc};
+use super::st_lint::{is_builtin_type, is_valid_iec_identifier, length_note};
+use super::st_scope::st_units;
 use super::xref::build_cross_references;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,126 @@ impl ValidateOptions {
     }
 }
 
+/// One diagnostic code, the severities it is reported with and what it means.
+pub struct DiagnosticCode {
+    pub code: &'static str,
+    pub area: &'static str,
+    pub severities: &'static [&'static str],
+    pub meaning: &'static str,
+}
+
+/// The only list of diagnostic codes: `ce://guide/codes` is written from it.
+pub const DIAGNOSTIC_CODES: &[DiagnosticCode] = &[
+    DiagnosticCode {
+        code: "CE1001",
+        area: "Identifiers",
+        severities: &["error"],
+        meaning: "Invalid name of a DDT or DFB, including names over 32 characters",
+    },
+    DiagnosticCode {
+        code: "CE1002",
+        area: "Identifiers",
+        severities: &["error"],
+        meaning: "Invalid name of a variable, including names over 32 characters",
+    },
+    DiagnosticCode {
+        code: "CE1010",
+        area: "Identifiers",
+        severities: &["error"],
+        meaning: "Duplicate name, ignoring case (DDT, DFB, variable or section)",
+    },
+    DiagnosticCode {
+        code: "CE1020",
+        area: "Types",
+        severities: &["warning"],
+        meaning: "Data type that this file does not declare; it may come from a library",
+    },
+    DiagnosticCode {
+        code: "CE1030",
+        area: "Memory",
+        severities: &["warning"],
+        meaning: "Two variables on exactly the same topological address",
+    },
+    DiagnosticCode {
+        code: "CE1031",
+        area: "Memory",
+        severities: &["error"],
+        meaning: "Malformed topological address",
+    },
+    DiagnosticCode {
+        code: "CE1032",
+        area: "Memory",
+        severities: &["error"],
+        meaning: "Overlapping `%MW`/`%MD`/`%MF` words",
+    },
+    DiagnosticCode {
+        code: "CE2001",
+        area: "ST lint",
+        severities: &["error"],
+        meaning: "Unterminated ST comment",
+    },
+    DiagnosticCode {
+        code: "CE2002",
+        area: "ST lint",
+        severities: &["error"],
+        meaning: "Unterminated ST string literal",
+    },
+    DiagnosticCode {
+        code: "CE2003",
+        area: "ST lint",
+        severities: &["error"],
+        meaning: "Unbalanced ST block (`IF`/`FOR`/`WHILE`/`CASE`/`REPEAT`)",
+    },
+    DiagnosticCode {
+        code: "CE2004",
+        area: "ST lint",
+        severities: &["error"],
+        meaning: "Write to a constant",
+    },
+    DiagnosticCode {
+        code: "CE2005",
+        area: "Program",
+        severities: &["error", "warning"],
+        meaning: "Undeclared variable in the logic, SFC charts included; warning for an unknown function or block call",
+    },
+    DiagnosticCode {
+        code: "CE2010",
+        area: "Tasks",
+        severities: &["error"],
+        meaning: "A task lists a section that does not exist",
+    },
+    DiagnosticCode {
+        code: "CE2011",
+        area: "Tasks",
+        severities: &["warning"],
+        meaning: "Section that no task runs",
+    },
+    DiagnosticCode {
+        code: "CE3001",
+        area: "Animation tables",
+        severities: &["error"],
+        meaning: "Undeclared variable in an animation table",
+    },
+    DiagnosticCode {
+        code: "CE3010",
+        area: "Operator screens",
+        severities: &["error"],
+        meaning: "Undeclared variable in a screen object",
+    },
+    DiagnosticCode {
+        code: "CE3020",
+        area: "Functional modules",
+        severities: &["warning"],
+        meaning: "Unknown `FMId`",
+    },
+    DiagnosticCode {
+        code: "CE4001",
+        area: "Audit",
+        severities: &["warning"],
+        meaning: "Variable declared and never used (with `include_unused: true`)",
+    },
+];
+
 pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationReport {
     let mut diags: Vec<ValidationDiagnostic> = Vec::new();
 
@@ -69,7 +190,11 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 severity: "error".into(),
                 category: "types".into(),
                 location: format!("DDT:{}", ddt.name),
-                message: format!("Invalid DDT identifier `{}`", ddt.name),
+                message: format!(
+                    "Invalid DDT identifier `{}`{}",
+                    ddt.name,
+                    length_note(&ddt.name)
+                ),
                 hint: Some(
                     "Use a valid IEC 61131-3 identifier that is not a reserved keyword.".into(),
                 ),
@@ -104,7 +229,11 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 severity: "error".into(),
                 category: "types".into(),
                 location: format!("DFB:{}", dfb.name),
-                message: format!("Invalid DFB identifier `{}`", dfb.name),
+                message: format!(
+                    "Invalid DFB identifier `{}`{}",
+                    dfb.name,
+                    length_note(&dfb.name)
+                ),
                 hint: None,
             });
         }
@@ -211,7 +340,11 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 severity: "error".into(),
                 category: "variables".into(),
                 location: format!("Variable:{}", v.name),
-                message: format!("Invalid variable identifier `{}`", v.name),
+                message: format!(
+                    "Invalid variable identifier `{}`{}",
+                    v.name,
+                    length_note(&v.name)
+                ),
                 hint: Some("Variable names must be valid IEC 61131-3 identifiers.".into()),
             });
         }
@@ -355,15 +488,6 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
 
     // Sections: duplicate names, orphan sections, FMId checks, ST & SFC ST lint
     let mut sec_seen: HashMap<String, String> = HashMap::new();
-    let mut st_scope = declared_vars_upper.clone();
-    for d in &doc.dfbs {
-        st_scope.insert(d.name.to_ascii_uppercase());
-    }
-    for s in &doc.sections {
-        st_scope.insert(s.name.to_ascii_uppercase());
-        collect_sfc_steps(&s.body, &mut st_scope);
-    }
-
     for sec in &doc.sections {
         let up = sec.name.to_ascii_uppercase();
         if let Some(prev) = sec_seen.insert(up.clone(), sec.name.clone()) {
@@ -408,102 +532,20 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 hint: None,
             });
         }
-        if opts.include_st_lint {
-            let scope = if doc.variables.is_empty() {
-                None
-            } else {
-                Some(&st_scope)
-            };
-            if sec.language == "ST"
-                && let Some(code) = &sec.body.text
-            {
-                let lint = lint_st(code, scope, Some(&constants_upper));
-                for d in lint.diagnostics {
-                    diags.push(ValidationDiagnostic {
-                        code: d.code,
-                        severity: d.severity,
-                        category: "st_lint".into(),
-                        location: format!("Section:{}:{}", sec.name, d.line),
-                        message: d.message,
-                        hint: d.hint,
-                    });
-                }
-            }
-            if !sec.body.sfc_parts.is_empty() {
-                lint_sfc_parts_st(
-                    &sec.body.sfc_parts,
-                    &format!("Section:{}", sec.name),
-                    scope,
-                    Some(&constants_upper),
-                    &mut diags,
-                );
-            }
-        }
     }
 
-    // DFB ST lint with strictly isolated DFB local scope & local constants
     if opts.include_st_lint {
-        let dfb_names_upper: HashSet<String> = doc
-            .dfbs
-            .iter()
-            .map(|d| d.name.to_ascii_uppercase())
-            .collect();
-
-        for dfb in &doc.dfbs {
-            let mut local_scope = dfb_names_upper.clone();
-            local_scope.insert(dfb.name.to_ascii_uppercase());
-            let mut local_constants: HashSet<String> = HashSet::new();
-
-            for v in dfb
-                .inputs
-                .iter()
-                .chain(&dfb.inouts)
-                .chain(&dfb.outputs)
-                .chain(&dfb.public_vars)
-                .chain(&dfb.private_vars)
-            {
-                let up = v.name.to_ascii_uppercase();
-                local_scope.insert(up.clone());
-                if v.is_constant() {
-                    local_constants.insert(up);
-                }
-            }
-            for v in &dfb.external_vars {
-                let up = v.name.to_ascii_uppercase();
-                local_scope.insert(up.clone());
-                if v.is_constant() || constants_upper.contains(&up) {
-                    local_constants.insert(up);
-                }
-            }
-            for sub in &dfb.sections {
-                collect_sfc_steps(&sub.body, &mut local_scope);
-            }
-
-            for sub in &dfb.sections {
-                if sub.language == "ST"
-                    && let Some(code) = sub.source.as_deref().or(sub.body.text.as_deref())
-                {
-                    let lint = lint_st(code, Some(&local_scope), Some(&local_constants));
-                    for d in lint.diagnostics {
-                        diags.push(ValidationDiagnostic {
-                            code: d.code,
-                            severity: d.severity,
-                            category: "st_lint".into(),
-                            location: format!("DFB:{}.{}:{}", dfb.name, sub.name, d.line),
-                            message: d.message,
-                            hint: d.hint,
-                        });
-                    }
-                }
-                if !sub.body.sfc_parts.is_empty() {
-                    lint_sfc_parts_st(
-                        &sub.body.sfc_parts,
-                        &format!("DFB:{}.{}", dfb.name, sub.name),
-                        Some(&local_scope),
-                        Some(&local_constants),
-                        &mut diags,
-                    );
-                }
+        for unit in st_units(doc) {
+            let place = if unit.kind == "dfb" { "DFB" } else { "Section" };
+            for d in unit.lint().diagnostics {
+                diags.push(ValidationDiagnostic {
+                    code: d.code,
+                    severity: d.severity,
+                    category: "st_lint".into(),
+                    location: format!("{place}:{}:{}", unit.container, d.line),
+                    message: d.message,
+                    hint: d.hint,
+                });
             }
         }
     }
@@ -582,59 +624,6 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
         warnings,
         infos,
         diagnostics: diags,
-    }
-}
-
-fn collect_sfc_steps(body: &SectionBody, scope: &mut HashSet<String>) {
-    for step in &body.sfc_steps {
-        scope.insert(step.to_ascii_uppercase());
-    }
-    for part in &body.sfc_parts {
-        collect_sfc_steps(&part.body, scope);
-    }
-}
-
-fn lint_sfc_parts_st(
-    parts: &[SfcPart],
-    parent_prefix: &str,
-    scope: Option<&HashSet<String>>,
-    constants: Option<&HashSet<String>>,
-    diags: &mut Vec<ValidationDiagnostic>,
-) {
-    for part in parts {
-        let prefix = format!("{parent_prefix}/{}[{}]", part.kind, part.name);
-        if part.language == "ST"
-            && let Some(code) = part.source.as_deref().or(part.body.text.as_deref())
-        {
-            // SFC ST transitions assign their result to the transition's own name (`Tr_1 := ...;`).
-            let owned_scope;
-            let effective_scope = if part.kind == "transition" && !part.name.is_empty() {
-                if let Some(base) = scope {
-                    let mut extended = base.clone();
-                    extended.insert(part.name.to_ascii_uppercase());
-                    owned_scope = extended;
-                    Some(&owned_scope)
-                } else {
-                    None
-                }
-            } else {
-                scope
-            };
-            let lint = lint_st(code, effective_scope, constants);
-            for d in lint.diagnostics {
-                diags.push(ValidationDiagnostic {
-                    code: d.code,
-                    severity: d.severity,
-                    category: "st_lint".into(),
-                    location: format!("{prefix}:{}", d.line),
-                    message: d.message,
-                    hint: d.hint,
-                });
-            }
-        }
-        if !part.body.sfc_parts.is_empty() {
-            lint_sfc_parts_st(&part.body.sfc_parts, &prefix, scope, constants, diags);
-        }
     }
 }
 

@@ -1,15 +1,15 @@
 //! Pure-Rust offline XML/ZEF editor, CSV import/export, and atomic multi-step batch engine.
 
 use super::model::ProjectDoc;
-use super::parse::{
-    load_xml_from_path, normalize_xml_prolog_to_utf8, parse_file, parse_xml,
-    validate_zef_entry_name,
-};
-use super::st_lint::is_valid_iec_identifier;
+use super::parse::{load_xml_from_path, parse_file, parse_xml, validate_zef_entry_name};
+use super::references::{Place, Slot, places_in};
+use super::st_lint::{is_valid_iec_identifier, length_note};
 use super::validate::{ValidateOptions, ValidationDiff, diff_validations, validate_project};
+use super::xml::{normalize_prolog_to_utf8, xml_escape_attr, xml_escape_text};
 use super::xref::build_cross_references;
 use crate::config::check_write_allowed;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
+use crate::files;
 use crate::suggest::format_suggestions;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,9 +17,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -221,34 +218,6 @@ fn default_st() -> String {
     "ST".into()
 }
 
-pub fn xml_escape_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-pub fn xml_escape_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn render_variable_xml(
     name: &str,
     type_name: &str,
@@ -316,7 +285,8 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
             } => {
                 if !is_valid_iec_identifier(name) {
                     return Err(Error::invalid(format!(
-                        "`{name}` is not a valid IEC 61131-3 identifier"
+                        "`{name}` is not a valid IEC 61131-3 identifier{}",
+                        length_note(name)
                     )));
                 }
                 if proj
@@ -391,10 +361,21 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                         .find(|r| r.variable.eq_ignore_ascii_case(&existing.name))
                     {
                         return Err(Error::new(
-                            "variable_in_use",
+                            ErrorCode::VariableInUse,
                             format!(
                                 "Refusing to delete `{}`: still referenced {} time(s). Pass force=true to override.",
                                 existing.name, r.total_uses
+                            ),
+                        ));
+                    }
+                    // Aliases, modules and whatever else a rename would have to change.
+                    let ties = reference_edits(&current, &existing.name, "")?;
+                    if let Some((place, ..)) = ties.first() {
+                        return Err(Error::new(
+                            ErrorCode::VariableInUse,
+                            format!(
+                                "Refusing to delete `{}`: the project still names it ({place:?}). Pass force=true to override.",
+                                existing.name
                             ),
                         ));
                     }
@@ -409,7 +390,8 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
             } => {
                 if !is_valid_iec_identifier(new_name) {
                     return Err(Error::invalid(format!(
-                        "`{new_name}` is not a valid IEC 61131-3 identifier"
+                        "`{new_name}` is not a valid IEC 61131-3 identifier{}",
+                        length_note(new_name)
                     )));
                 }
                 let existing = proj
@@ -459,7 +441,8 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
             } => {
                 if !is_valid_iec_identifier(new_name) {
                     return Err(Error::invalid(format!(
-                        "`{new_name}` is not a valid IEC 61131-3 identifier"
+                        "`{new_name}` is not a valid IEC 61131-3 identifier{}",
+                        length_note(new_name)
                     )));
                 }
                 if proj
@@ -513,7 +496,8 @@ pub fn apply_ddt_ops(xml: &str, ops: &[DdtEditOp]) -> Result<(String, Vec<String
             } => {
                 if !is_valid_iec_identifier(name) {
                     return Err(Error::invalid(format!(
-                        "`{name}` is not a valid IEC 61131-3 identifier"
+                        "`{name}` is not a valid IEC 61131-3 identifier{}",
+                        length_note(name)
                     )));
                 }
                 if proj.ddts.iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
@@ -582,7 +566,7 @@ pub fn apply_ddt_ops(xml: &str, ops: &[DdtEditOp]) -> Result<(String, Vec<String
                         .collect();
                     if !in_use.is_empty() {
                         return Err(Error::new(
-                            "type_in_use",
+                            ErrorCode::TypeInUse,
                             format!(
                                 "Refusing to delete DDT `{}`: used by {}. Pass force=true to override.",
                                 existing.name,
@@ -617,7 +601,8 @@ pub fn apply_section_ops(xml: &str, ops: &[SectionEditOp]) -> Result<(String, Ve
             } => {
                 if !is_valid_iec_identifier(name) {
                     return Err(Error::invalid(format!(
-                        "`{name}` is not a valid IEC 61131-3 section name"
+                        "`{name}` is not a valid IEC 61131-3 section name{}",
+                        length_note(name)
                     )));
                 }
                 if proj
@@ -987,7 +972,7 @@ pub fn run_batch(
         let diff = diff_validations(&before, &after);
         if fail_on_validation_errors && diff.regression {
             let mut err = Error::new(
-                "validation_failed",
+                ErrorCode::ValidationFailed,
                 format!(
                     "Batch aborted (rolled back): introduced {} new error(s)",
                     diff.added.iter().filter(|d| d.severity == "error").count()
@@ -1333,50 +1318,7 @@ fn csv_field(s: &str) -> String {
 }
 
 /// Writes `bytes` to `path` and flushes them to stable storage.
-fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<()> {
-    let werr = |e: std::io::Error| {
-        Error::new(
-            "file_error",
-            format!("Could not write temporary file {}: {e}", path.display()),
-        )
-    };
-    let mut file = std::fs::File::create(path).map_err(werr)?;
-    file.write_all(bytes).map_err(werr)?;
-    file.sync_all().map_err(werr)
-}
-
 /// Atomically replaces `to` with `from` (same directory). Never falls back to a non-atomic copy.
-#[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    use windows::core::PCWSTR;
-
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let (src, dst) = (wide(from), wide(to));
-    // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src.as_ptr()),
-            PCWSTR(dst.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(std::io::Error::other)
-}
-
-#[cfg(not(windows))]
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::rename(from, to)
-}
-
 /// Atomically writes XML (or repacked `.ZEF` preserving extra DTM/FDT entries), verifies roundtrip parse, and renames.
 ///
 /// Text is always written as UTF-8; a non-UTF-8 `encoding="..."` in the XML declaration is rewritten
@@ -1400,27 +1342,28 @@ pub fn write_exchange_atomic(
             parent.display()
         )));
     }
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{}.mcp-tmp-{}-{seq}",
-        dest_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("exchange"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
+    let tmp_path = files::temp_sibling(dest_path)?;
 
     let dest_is_zef = dest_path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zef"))
         || (dest_path == source_path && from_zef);
 
-    let xml_text = normalize_xml_prolog_to_utf8(new_xml);
+    let xml_text = normalize_prolog_to_utf8(new_xml);
     let write_res = if dest_is_zef {
         write_zef_file(source_path, &tmp_path, &xml_text, from_zef, zef_xml_entry)
     } else {
-        write_file_synced(&tmp_path, xml_text.as_bytes())
+        files::create_new(&tmp_path)
+            .and_then(|mut f| {
+                f.write_all(xml_text.as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::FileError,
+                    format!("Could not write temporary file {}: {e}", tmp_path.display()),
+                )
+            })
     };
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1431,24 +1374,12 @@ pub fn write_exchange_atomic(
     if let Err(e) = parse_file(&tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(Error::new(
-            "verification_failed",
+            ErrorCode::VerificationFailed,
             format!("Roundtrip verification failed; original file untouched: {e}"),
         ));
     }
 
-    // Atomic replace; on failure the original destination is left intact.
-    if let Err(e) = replace_file(&tmp_path, dest_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::new(
-            "file_error",
-            format!(
-                "Could not replace {} (original left untouched): {e}",
-                dest_path.display()
-            ),
-        ));
-    }
-
-    Ok(())
+    files::commit(&tmp_path, dest_path)
 }
 
 fn write_zef_file(
@@ -1459,11 +1390,11 @@ fn write_zef_file(
     zef_xml_entry: Option<&str>,
 ) -> Result<()> {
     let zerr = |what: &str, e: &dyn std::fmt::Display| {
-        Error::new("file_error", format!("ZEF {what} error: {e}"))
+        Error::new(ErrorCode::FileError, format!("ZEF {what} error: {e}"))
     };
-    let file = std::fs::File::create(tmp_path).map_err(|e| {
+    let file = files::create_new(tmp_path).map_err(|e| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not create {}: {e}", tmp_path.display()),
         )
     })?;
@@ -1484,7 +1415,7 @@ fn write_zef_file(
         // Stream-copy every other entry (DTM/FDT binaries, ...) without decompressing it.
         let src = std::fs::File::open(source_path).map_err(|e| {
             Error::new(
-                "file_error",
+                ErrorCode::FileError,
                 format!(
                     "Could not re-open source archive {} to preserve extra entries: {e}",
                     source_path.display()
@@ -1493,7 +1424,7 @@ fn write_zef_file(
         })?;
         let mut archive = zip::ZipArchive::new(std::io::BufReader::new(src)).map_err(|e| {
             Error::new(
-                "file_error",
+                ErrorCode::FileError,
                 format!(
                     "Could not read source archive {} to preserve extra entries: {e}",
                     source_path.display()
@@ -1504,7 +1435,10 @@ fn write_zef_file(
             let entry = archive
                 .by_index_raw(i)
                 .map_err(|e| zerr(&format!("read entry #{i}"), &e))?;
-            let name = entry.name().to_owned();
+            let name = entry
+                .name()
+                .map_err(|e| zerr(&format!("read name of entry #{i}"), &e))?
+                .into_owned();
             validate_zef_entry_name(&name)?;
             if name == xml_name {
                 continue;
@@ -1524,7 +1458,7 @@ fn write_zef_file(
 
 fn parse_doc(xml: &str) -> Result<roxmltree::Document<'_>> {
     roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))
 }
 
 /// Converts `\n` in an inserted snippet to `\r\n` when the target document uses CRLF line endings.
@@ -1914,11 +1848,14 @@ fn remove_root_child_by_attr(xml: &str, tag: &str, attr: &str, expected: &str) -
 fn ensure_task_section_desc(xml: &str, task: &str, section: &str) -> Result<String> {
     let doc = parse_doc(xml)?;
     let root = doc.root_element();
-    for node in root.descendants().filter(|n| n.is_element()) {
-        if node.tag_name().name() == "taskDesc"
-            && node
-                .attribute("task")
-                .is_some_and(|t| t.eq_ignore_ascii_case(task))
+    let tasks: Vec<roxmltree::Node> = root
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "taskDesc")
+        .collect();
+    for &node in &tasks {
+        if node
+            .attribute("task")
+            .is_some_and(|t| t.eq_ignore_ascii_case(task))
         {
             let already = node.children().any(|c| {
                 c.is_element()
@@ -1929,13 +1866,31 @@ fn ensure_task_section_desc(xml: &str, task: &str, section: &str) -> Result<Stri
             if already {
                 return Ok(xml.to_owned());
             }
-            let desc = format!("<sectionDesc name=\"{}\"/>", xml_escape_attr(section));
+            let order = node
+                .children()
+                .filter_map(|c| c.attribute("SectionOrder")?.trim().parse::<u32>().ok())
+                .max()
+                .map(|last| format!(" SectionOrder=\"{}\"", last.saturating_add(1)))
+                .unwrap_or_default();
+            let desc = format!(
+                "<sectionDesc name=\"{}\"{order}/>",
+                xml_escape_attr(section)
+            );
             let indent = line_indent(xml, node.range().start);
             let (range, text) = append_child_edit(xml, node, &desc, indent);
             return Ok(splice(xml, range, &text));
         }
     }
-    Ok(xml.to_owned())
+    // Without its entry in the task, Control Expert never runs the section and
+    // says nothing. A partial file with no task at all has nowhere to put it.
+    if tasks.is_empty() {
+        return Ok(xml.to_owned());
+    }
+    let names: Vec<&str> = tasks.iter().filter_map(|t| t.attribute("task")).collect();
+    Err(Error::invalid(format!(
+        "Task `{task}` does not exist in this project; its tasks are {}",
+        names.join(", ")
+    )))
 }
 
 fn replace_section_source(
@@ -1945,7 +1900,7 @@ fn replace_section_source(
     new_source: &str,
 ) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let root = doc.root_element();
     for prog in root
         .children()
@@ -1983,7 +1938,7 @@ fn replace_section_source(
 
 fn remove_section_node(xml: &str, section_name: &str) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let root = doc.root_element();
     for prog in root.children().filter(|n| {
         n.is_element()
@@ -2009,7 +1964,7 @@ fn remove_section_node(xml: &str, section_name: &str) -> Result<String> {
 
 fn remove_task_section_desc(xml: &str, section_name: &str) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let ranges: Vec<Range<usize>> = doc
         .root_element()
         .descendants()
@@ -2028,63 +1983,56 @@ fn remove_task_section_desc(xml: &str, section_name: &str) -> Result<String> {
     Ok(apply_edits(xml, edits))
 }
 
-/// Attributes holding global-variable references, per element tag.
-fn reference_attrs_for(tag: &str) -> &'static [&'static str] {
-    match tag {
-        "inputVariable" | "outputVariable" => &["effectiveParameter"],
-        "contact" => &["contactVariableName"],
-        "coil" => &["coilVariableName"],
-        "elementDescription" | "varAnim" | "varPilot" => &["name"],
-        "FFBBlock" => &["instanceName"],
-        "linkSource" | "linkDestination" => &["parentObjectName"],
-        _ => &[],
-    }
-}
-
-/// Rewrites identifier references inside `<STSource>`, `<ILSource>`, FBD/LD attributes,
-/// animation tables, and `<IOScreen>` variable bindings. Content of `<FBSource>` (DFB definitions)
-/// is skipped because DFB locals/parameters live in their own scope.
-fn rewrite_variable_references(xml: &str, old_name: &str, new_name: &str) -> Result<String> {
+/// Edits that rename `old_name` wherever [`references`](super::references) lists a variable
+/// name. Content of `<FBSource>` (DFB definitions) is skipped because DFB locals and parameters
+/// live in their own scope.
+fn reference_edits(
+    xml: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<Vec<(Place, Range<usize>, String)>> {
     let doc = parse_doc(xml)?;
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-
+    let mut edits = Vec::new();
     for node in doc.root_element().descendants().filter(|n| n.is_element()) {
-        if node
-            .ancestors()
-            .any(|a| a.is_element() && a.tag_name().name() == "FBSource")
-        {
-            continue;
-        }
-        let tag = node.tag_name().name();
-        match tag {
-            "STSource" | "ILSource" | "expression" | "statement" => {
-                // Rewrite only the element content (raw text, CDATA sections and everything after
-                // XML comments) so the open/close tags and attributes stay byte-identical.
-                if let Some(content) = element_content_range(xml, node) {
+        for (place, slot) in places_in(node) {
+            if node.ancestors().any(|a| a.tag_name().name() == "FBSource") {
+                break;
+            }
+            match slot {
+                Slot::Content => {
+                    // Rewrite only the element content (raw text, CDATA sections and everything
+                    // after XML comments) so tags and attributes stay byte-identical.
+                    let Some(content) = element_content_range(xml, node) else {
+                        continue;
+                    };
                     let raw = &xml[content.clone()];
                     let rewritten = rewrite_raw_content(raw, &|text| {
                         replace_ident_case_insensitive(text, old_name, new_name)
                     });
                     if rewritten != raw {
-                        edits.push((content, rewritten));
+                        edits.push((place, content, rewritten));
                     }
                 }
-            }
-            _ => {
-                for attr_name in reference_attrs_for(tag) {
-                    let Some(attr) = node.attribute_node(*attr_name) else {
+                Slot::Attr(name) => {
+                    let Some(attr) = node.attribute_node(name) else {
                         continue;
                     };
-                    let val = attr.value();
-                    let replaced = replace_ident_case_insensitive(val, old_name, new_name);
-                    if replaced != val {
-                        edits.push((attr.range_value(), xml_escape_attr(&replaced)));
+                    let replaced = replace_ident_case_insensitive(attr.value(), old_name, new_name);
+                    if replaced != attr.value() {
+                        edits.push((place, attr.range_value(), xml_escape_attr(&replaced)));
                     }
                 }
             }
         }
     }
+    Ok(edits)
+}
 
+fn rewrite_variable_references(xml: &str, old_name: &str, new_name: &str) -> Result<String> {
+    let edits = reference_edits(xml, old_name, new_name)?
+        .into_iter()
+        .map(|(_, range, text)| (range, text))
+        .collect();
     Ok(apply_edits(xml, edits))
 }
 
@@ -2396,7 +2344,7 @@ fn replace_root_child_by_attr(
     replacement: &str,
 ) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let root = doc.root_element();
     for child in root
         .children()
@@ -2428,7 +2376,7 @@ fn replace_dfb_section_source(
     new_source: &str,
 ) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let root = doc.root_element();
     for fb in root
         .children()
@@ -2526,7 +2474,7 @@ fn replace_screen_text(
     to: &str,
 ) -> Result<(String, usize)> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
 
     for screen in collect_matching_screens(doc.root_element(), target_screen) {
@@ -2585,7 +2533,7 @@ fn rebind_screen_variable(
     to: &str,
 ) -> Result<(String, usize)> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
 
     for screen in collect_matching_screens(doc.root_element(), target_screen) {

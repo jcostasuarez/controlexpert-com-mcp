@@ -111,14 +111,6 @@ const SAFE_ALLOWLIST: &[(&str, &str)] = &[
         "configuration only; connecting is gated by TargetConnectionOpen",
     ),
     (
-        "UnityProServer.IApplication.SetSimulatorConnectionAddress",
-        "simulator target configuration; required by simulator workflows",
-    ),
-    (
-        "UnityProServer.IApplication.SetSimulatorConnectionDriver",
-        "simulator target configuration; required by simulator workflows",
-    ),
-    (
         "UnityProServer.IPSRApplicationRef.AddExternalClientConnected",
         "HMI client registration, no device effect",
     ),

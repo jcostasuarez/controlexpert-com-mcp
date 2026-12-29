@@ -3,7 +3,7 @@
 use crate::{
     com_scope::ComScope,
     error::{Error, Result},
-    server::Server,
+    session::ComSession,
     xef,
 };
 use schemars::JsonSchema;
@@ -65,7 +65,7 @@ pub struct ProjectExportXefParams {
 pub struct ProjectAnalyzeParams {
     /// application.$object returned by ce_session_start.
     pub handle: String,
-    /// Optional project.$object handle to reuse.
+    /// Optional write-access project.$object handle to reuse.
     pub project: Option<String>,
 }
 
@@ -102,8 +102,8 @@ fn capture_field<T>(field: &str, res: Result<T>, errors: &mut Vec<Value>) -> Opt
     }
 }
 
-pub async fn project_info(server: &Server, p: ProjectInfoParams) -> Result<Value> {
-    let mut scope = ComScope::new(server);
+pub async fn project_info(session: &ComSession, p: ProjectInfoParams) -> Result<Value> {
+    let mut scope = ComScope::new(session);
     let res = async {
         let proj = scope
             .project(&p.handle, p.project.as_deref(), false)
@@ -232,12 +232,12 @@ pub async fn project_info(server: &Server, p: ProjectInfoParams) -> Result<Value
     res
 }
 
-pub async fn project_export_xef(server: &Server, p: ProjectExportXefParams) -> Result<Value> {
-    let path = server
+pub async fn project_export_xef(session: &ComSession, p: ProjectExportXefParams) -> Result<Value> {
+    let path = session
         .path_policy
         .resolve_write(&p.file_path, &["xef"], p.overwrite)?;
 
-    let mut scope = ComScope::new(server);
+    let mut scope = ComScope::new(session);
     let exported = async {
         let proj = scope
             .project(&p.handle, p.project.as_deref(), false)
@@ -254,7 +254,7 @@ pub async fn project_export_xef(server: &Server, p: ProjectExportXefParams) -> R
     scope.release().await;
     exported?;
 
-    server.xef_cache.invalidate(&path);
+    session.xef_cache.invalidate(&path);
     let mut out = json!({
         "file_path": path.to_string_lossy(),
         "exported": true,
@@ -267,18 +267,17 @@ pub async fn project_export_xef(server: &Server, p: ProjectExportXefParams) -> R
         ]
     });
     if p.include_overview {
-        let (doc, _) = server.xef_cache.load(&path)?;
+        let (doc, _) = session.xef_cache.load(&path)?;
         out["overview"] = xef::overview(&doc);
     }
     Ok(out)
 }
 
-pub async fn project_analyze(server: &Server, p: ProjectAnalyzeParams) -> Result<Value> {
-    let mut scope = ComScope::new(server);
+pub async fn project_analyze(session: &ComSession, p: ProjectAnalyzeParams) -> Result<Value> {
+    let mut scope = ComScope::new(session);
     let res = async {
-        let proj = scope
-            .project(&p.handle, p.project.as_deref(), false)
-            .await?;
+        // Control Expert refuses to analyze a project opened for reading (0xA8A72712).
+        let proj = scope.project(&p.handle, p.project.as_deref(), true).await?;
         let analyze_return = scope.call(&proj, PROJECT_ANALYZE, &[]).await?;
         let mut errors = Vec::new();
         let build_state = capture_field(
@@ -301,18 +300,18 @@ pub async fn project_analyze(server: &Server, p: ProjectAnalyzeParams) -> Result
     res
 }
 
-pub async fn project_save(server: &Server, p: ProjectSaveParams) -> Result<Value> {
-    server.path_policy.require_writable("ce_project_save")?;
+pub async fn project_save(session: &ComSession, p: ProjectSaveParams) -> Result<Value> {
+    session.path_policy.require_writable("ce_project_save")?;
     let save_as_path = match &p.save_as {
-        Some(dest) => Some(
-            server
-                .path_policy
-                .resolve_write(dest, &["stu", "sta"], p.overwrite)?,
-        ),
+        Some(dest) => Some(session.path_policy.resolve_write(
+            dest,
+            &["stu", "sta"],
+            p.overwrite,
+        )?),
         None => None,
     };
 
-    let mut scope = ComScope::new(server);
+    let mut scope = ComScope::new(session);
     let res = async {
         let proj = scope.project(&p.handle, p.project.as_deref(), true).await?;
         if let Some(dest) = &save_as_path {
@@ -327,7 +326,7 @@ pub async fn project_save(server: &Server, p: ProjectSaveParams) -> Result<Value
             if let Some(file_str) = current_file.as_str()
                 && !file_str.trim().is_empty()
             {
-                server.path_policy.check_write_path(Path::new(file_str))?;
+                session.path_policy.check_write_path(Path::new(file_str))?;
             } else {
                 return Err(Error::invalid(
                     "Cannot verify destination path for in-place Save (ProjectFileName is empty); pass save_as instead",
@@ -347,13 +346,15 @@ mod tests {
     use super::*;
     use crate::{
         config::{Config, ToolProfile},
+        error::ErrorCode,
         runtime::{Action, Runtime},
+        server::Server,
     };
     use std::{
         collections::BTreeMap,
         path::PathBuf,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         },
     };
@@ -390,12 +391,12 @@ mod tests {
             Action::Release { handle } => Ok(json!({"released": handle})),
             _ => Ok(json!({})),
         });
-        let initial = srv.runtime.replace(mock);
+        let initial = srv.session.runtime.replace(mock);
         initial.unwrap().shutdown().await.unwrap();
 
         // In-place ce_project_save (save_as=None) rejects protected .STU.
         let err = project_save(
-            &srv,
+            &srv.session,
             ProjectSaveParams {
                 handle: "app:1".into(),
                 project: None,
@@ -409,13 +410,20 @@ mod tests {
 
         // In-place ce_api_call(IProject.Save) also checks ProjectFileName and rejects.
         let err = srv
+            .session
             .invoke_api_call("proj:1".into(), PROJECT_SAVE, BTreeMap::new())
             .await
             .unwrap_err();
         assert_eq!(err.code, "protected_path");
 
         assert!(!save_called.load(Ordering::SeqCst));
-        srv.runtime.as_ref().unwrap().shutdown().await.unwrap();
+        srv.session
+            .runtime
+            .as_ref()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&protected);
     }
 
@@ -428,18 +436,21 @@ mod tests {
                     Ok(json!({"return": {"$object": "proj:1"}, "outputs": {}}))
                 }
                 PROJECT_NAME => Ok(json!({"return": "DemoPlant", "outputs": {}})),
-                PROJECT_COMMENT => Err(Error::new("com_error", "Comment property unavailable")),
-                PROJECT_DFBS => Err(Error::new("com_error", "DFB collection locked")),
+                PROJECT_COMMENT => Err(Error::new(
+                    ErrorCode::ComError,
+                    "Comment property unavailable",
+                )),
+                PROJECT_DFBS => Err(Error::new(ErrorCode::ComError, "DFB collection locked")),
                 _ => Ok(json!({"return": null, "outputs": {}})),
             },
             Action::Release { handle } => Ok(json!({"released": handle})),
             _ => Ok(json!({})),
         });
-        let initial = srv.runtime.replace(mock);
+        let initial = srv.session.runtime.replace(mock);
         initial.unwrap().shutdown().await.unwrap();
 
         let out = project_info(
-            &srv,
+            &srv.session,
             ProjectInfoParams {
                 handle: "app:1".into(),
                 project: None,
@@ -464,6 +475,69 @@ mod tests {
         // Verify save_as with protected path fails before COM even starts.
         let protected = PathBuf::from(r"C:\Protected\Plant\p.STU");
         let _ = protected;
-        srv.runtime.as_ref().unwrap().shutdown().await.unwrap();
+        srv.session
+            .runtime
+            .as_ref()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn analyze_asks_for_write_access_and_gives_it_back() {
+        const DENIED: &str = "write access is required";
+        let mut srv = Server::new("15.1").unwrap();
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let released_cb = released.clone();
+        // Like Control Expert: only a project taken with the write token can be analyzed.
+        let mock = Runtime::start_mock(move |action| match action {
+            Action::Call {
+                handle,
+                operation,
+                arguments,
+            } => match operation.id.as_str() {
+                "UnityProServer.IApplication.Project:get" => {
+                    let write = arguments.get("lWriteAccessToken") == Some(&json!(1));
+                    let project = if write { "proj:write" } else { "proj:read" };
+                    Ok(json!({"return": {"$object": project}, "outputs": {}}))
+                }
+                PROJECT_ANALYZE if handle != "proj:write" => {
+                    Err(Error::new(ErrorCode::ComError, DENIED))
+                }
+                PROJECT_BUILD_STATE => Ok(json!({"return": 2, "outputs": {}})),
+                _ => Ok(json!({"return": null, "outputs": {}})),
+            },
+            Action::Release { handle } => {
+                released_cb.lock().unwrap().push(handle.clone());
+                Ok(json!({"released": handle}))
+            }
+            _ => Ok(json!({})),
+        });
+        let initial = srv.session.runtime.replace(mock);
+        initial.unwrap().shutdown().await.unwrap();
+        let analyze = |project: Option<&str>| {
+            project_analyze(
+                &srv.session,
+                ProjectAnalyzeParams {
+                    handle: "app:1".into(),
+                    project: project.map(str::to_owned),
+                },
+            )
+        };
+
+        let out = analyze(None).await.unwrap();
+        assert_eq!(out["build_state"], 2);
+        assert_eq!(*released.lock().unwrap(), ["proj:write"]);
+        // A handle passed by the caller is used as it is and stays with the caller.
+        assert!(analyze(Some("proj:write")).await.is_ok());
+        assert_eq!(
+            analyze(Some("proj:read")).await.unwrap_err().message,
+            DENIED
+        );
+        assert_eq!(released.lock().unwrap().len(), 1);
+
+        let runtime = srv.session.runtime.as_ref().unwrap();
+        runtime.shutdown().await.unwrap();
     }
 }

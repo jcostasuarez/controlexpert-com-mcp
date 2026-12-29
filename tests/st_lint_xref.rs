@@ -1,5 +1,6 @@
 use controlexpert_com_mcp::xef::{
     parse::parse_xml,
+    query::lint_project_st,
     st_lint::{
         TokenKind, extract_il_uses, extract_st_uses, is_builtin_func, is_builtin_type,
         is_ioddt_type, is_valid_iec_identifier, lint_st, tokenize_st,
@@ -968,4 +969,51 @@ fn xref_resolves_dfb_external_vars_and_unused_audit_recurses_sfc_and_dfb_section
         "truly unused DFB must be flagged unused: {:?}",
         audit.unused_dfbs
     );
+}
+
+/// `ce_xef_st_lint` and `ce_xef_validate` must give the same verdict on the same code.
+#[test]
+fn st_lint_and_validate_agree_on_sfc_steps_actions_and_dfbs() {
+    let xml = r#"<FEFExchangeFile>
+  <SFCProgram>
+    <identProgram name="Chart" type="section" task="MAST"/>
+    <chartSource><networkSFC><step stepName="S_Run"/></networkSFC></chartSource>
+    <transitionSource name="Tr_1"><STSource>Tr_1 := S_Run.x AND NoSuchA;</STSource></transitionSource>
+    <actionSource name="Act_1"><STSource>PUMP := NoSuchB;</STSource></actionSource>
+  </SFCProgram>
+  <program>
+    <identProgram name="Out" type="section" task="MAST"/>
+    <STSource>PUMP := S_Run.x;
+LIMIT_K := 3;</STSource>
+  </program>
+  <dataBlock>
+    <variables name="PUMP" typeName="BOOL"/>
+    <variables name="LIMIT_K" typeName="INT"><attribute name="IsConstant" value="-1"/></variables>
+  </dataBlock>
+</FEFExchangeFile>"#;
+    let doc = parse_xml(xml).unwrap();
+    let validated: Vec<String> = validate_project(&doc, ValidateOptions::full())
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.category == "st_lint")
+        .map(|d| format!("{} {}", d.location, d.message))
+        .collect();
+    let out = lint_project_st(Some(&doc), None, None, false, 0, 100).unwrap();
+    let mut linted = Vec::new();
+    for report in out["reports"].as_array().unwrap() {
+        for d in report["result"]["diagnostics"].as_array().unwrap() {
+            linted.push(format!(
+                "Section:{}:{} {}",
+                report["container"].as_str().unwrap(),
+                d["line"],
+                d["message"].as_str().unwrap()
+            ));
+        }
+    }
+    assert_eq!(validated, linted);
+    assert_eq!(linted.len(), 3, "{linted:?}");
+    assert!(!linted.iter().any(|d| d.contains("S_Run")), "{linted:?}");
+    // Asking for one section includes its actions and transitions.
+    let one = lint_project_st(Some(&doc), Some("chart"), None, true, 0, 100).unwrap();
+    assert_eq!(one["sections_checked"], 2);
 }

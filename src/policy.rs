@@ -1,6 +1,6 @@
 use crate::{
     catalog::Operation,
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
 };
 use serde_json::{Value, json};
 
@@ -32,6 +32,9 @@ pub enum Restriction {
     PlcConnection {
         simulator_exempt: bool,
     },
+    /// Chooses where "the simulator" is. Without the connection unlock it must
+    /// be this computer, or a real controller could pass for a simulator.
+    SimulatorEndpoint,
     /// Changes what runs on a controller. `simulator_exempt` operations are
     /// allowed after a live check that the owning application targets the simulator.
     PlcWrite {
@@ -69,6 +72,8 @@ impl ExecutionPolicy {
             "viewer": "Read-only, through ce_viewer_open on the same session. No editable UI and no multiple writers.",
             "simulator_connection": "TargetConnectionOpen with target=psrConnectToSimulator needs no unlock.",
             "simulator_write": "Transfers and PLC commands require a live check that the owning application has SelectTarget=psrConnectToSimulator and was not connected to a PLC by this server, immediately before the call.",
+            "simulator_endpoint": "The simulator must be on this computer (127.0.0.1 or localhost, any port).",
+            "online_build": "While the application is connected to a PLC, Build changes that PLC, so it also needs the PLC write unlock.",
             "process_termination": "KillProcess and ExitPServer are always blocked.",
             "environment": {
                 "build": format!("{ENV_BUILD}=1"),
@@ -108,7 +113,7 @@ impl ExecutionPolicy {
             )),
             Restriction::ProcessTermination => {
                 let mut error = Error::new(
-                    "operation_blocked",
+                    ErrorCode::OperationBlocked,
                     "Terminating Control Expert processes is not allowed through this server.",
                 );
                 error.details = Some(json!({"api_id": op.id, "reason": "process_termination"}));
@@ -148,7 +153,7 @@ impl ExecutionPolicy {
             return Ok(());
         }
         let mut error = Error::new(
-            "operation_blocked",
+            ErrorCode::OperationBlocked,
             format!("The {kind} {id} belongs to the restricted category {category}."),
         );
         let mut details = json!({
@@ -168,10 +173,13 @@ impl ExecutionPolicy {
                 json!({"restriction": "read_only_viewer", "viewer_tool": "ce_viewer_open", "read_write_allowed": false})
             }
             Restriction::Build => {
-                json!({"restriction": "build", "enabled": self.allow_build, "unlock_environment": format!("{ENV_BUILD}=1")})
+                json!({"restriction": "build", "enabled": self.allow_build, "online_build_enabled": self.allow_build && self.allow_plc_write, "unlock_environment": format!("{ENV_BUILD}=1")})
             }
             Restriction::PlcConnection { simulator_exempt } => {
                 json!({"restriction": "plc_connection", "enabled": self.allow_plc_connection, "simulator_target_allowed": simulator_exempt, "unlock_environment": format!("{ENV_PLC_CONNECTION}=1")})
+            }
+            Restriction::SimulatorEndpoint => {
+                json!({"restriction": "simulator_endpoint", "enabled": true, "only_this_computer": !self.allow_plc_connection, "unlock_environment": format!("{ENV_PLC_CONNECTION}=1")})
             }
             Restriction::PlcWrite { simulator_exempt } => {
                 json!({"restriction": "plc_write", "enabled": self.allow_plc_write, "simulator_requires_live_verification": simulator_exempt && !self.allow_plc_write, "unlock_environment": format!("{ENV_PLC_WRITE}=1")})
@@ -249,6 +257,8 @@ fn verb_restriction(op: &Operation) -> Restriction {
         Restriction::PlcConnection {
             simulator_exempt: exempt,
         }
+    } else if name.starts_with("setsimulatorconnection") {
+        Restriction::SimulatorEndpoint
     } else if name.starts_with("connect") || name.starts_with("updatedtmplclink") {
         Restriction::PlcConnection {
             simulator_exempt: false,
@@ -277,13 +287,32 @@ fn category_restriction(category: &str) -> Restriction {
     }
 }
 
+/// True when `address` (`host` or `host:port`) is this computer's loopback.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_loopback_address(address: &str) -> bool {
+    let address = address.trim();
+    if address == "::1" || address == "[::1]" {
+        return true;
+    }
+    let host = match address.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        Some(_) => return false,
+        None => address,
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn is_ui_entry(op: &Operation) -> bool {
     op.name.starts_with("Display") || op.name == "SetDisplayPosition"
 }
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn viewer_blocked(op: &Operation) -> Error {
     let mut error = Error::new(
-        "operation_blocked",
+        ErrorCode::OperationBlocked,
         "The agent session starts headless. Use ce_viewer_open to observe it; only DisplayStart in psrHmiReadOnly mode without command-line arguments is allowed.",
     );
     error.details = Some(
@@ -293,7 +322,7 @@ pub(crate) fn viewer_blocked(op: &Operation) -> Error {
 }
 
 pub(crate) fn blocked(op: &Operation, reason: &str, setting: &str, message: &str) -> Error {
-    let mut error = Error::new("operation_blocked", message);
+    let mut error = Error::new(ErrorCode::OperationBlocked, message);
     error.details = Some(json!({
         "api_id": op.id, "reason": reason, "unlock_environment": format!("{setting}=1"),
         "restart_required": true,
@@ -314,6 +343,32 @@ mod tests {
     }
     fn catalog() -> Catalog {
         Catalog::load(Profile::select("15.1").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn only_this_computer_counts_as_the_simulator() {
+        for ok in [
+            "127.0.0.1",
+            " 127.0.0.1:505 ",
+            "localhost",
+            "LOCALHOST:502",
+            "[::1]:502",
+            "::1",
+        ] {
+            assert!(is_loopback_address(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "192.0.2.10",
+            "192.0.2.10:502",
+            "127.0.0.1.example.com",
+            "localhost.example.com",
+            "127.0.0.1:x",
+            "127.0.0.1@192.0.2.10",
+            "SYS",
+        ] {
+            assert!(!is_loopback_address(bad), "{bad}");
+        }
     }
 
     #[test]

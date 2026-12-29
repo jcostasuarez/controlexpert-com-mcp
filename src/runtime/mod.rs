@@ -14,7 +14,7 @@
 //! - `shutdown` is bounded by a deadline so the process can always exit.
 use crate::{
     catalog::{Catalog, Operation},
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
     policy::ExecutionPolicy,
 };
 use diagnostics::{Trace, emit};
@@ -173,7 +173,7 @@ impl Delivery {
         self.handles.clear();
         self.result
             .take()
-            .unwrap_or_else(|| Err(Error::new("internal_error", "Result already taken")))
+            .unwrap_or_else(|| Err(Error::new(ErrorCode::InternalError, "Result already taken")))
     }
 }
 impl Drop for Delivery {
@@ -332,7 +332,7 @@ struct UnsupportedBackend;
 impl Backend for UnsupportedBackend {
     fn run(&mut self, _: Action, _: &Trace) -> Result<Value> {
         Err(Error::new(
-            "unsupported_platform",
+            ErrorCode::UnsupportedPlatform,
             "COM automation requires Windows; the catalog works on every platform.",
         ))
     }
@@ -440,7 +440,7 @@ impl Runtime {
         }) {
             current.shared.queued.fetch_sub(1, Ordering::SeqCst);
             return Err(Error::new(
-                "runtime_unavailable",
+                ErrorCode::RuntimeUnavailable,
                 format!("Could not queue the operation: {error}"),
             ));
         }
@@ -453,7 +453,7 @@ impl Runtime {
         loop {
             tokio::select! {
                 biased;
-                result = &mut rx => return result.map_err(|_| Error::new("runtime_unavailable", "The COM thread ended before answering"))?.accept(),
+                result = &mut rx => return result.map_err(|_| Error::new(ErrorCode::RuntimeUnavailable, "The COM thread ended before answering"))?.accept(),
                 _ = abandoned.wait_for(Option::is_some) => return Err(self.inner.wedged_error(&worker, &trace)),
                 _ = tokio::time::sleep(self.inner.options.slow_call_after) => trace.event("operation_waiting"),
             }
@@ -521,7 +521,7 @@ impl Runtime {
                     other => {
                         let out = (self.handler)(other)?;
                         let mut found = Vec::new();
-                        crate::com_scope::collect_objects(&out, &mut found);
+                        collect_objects(&out, &mut found);
                         for h in found {
                             if !self.objects.contains_key(&h) {
                                 self.next_id += 1;
@@ -633,7 +633,7 @@ impl Runtime {
                 stopped = state.wait_for(|s| *s != WorkerState::Running) => {
                     let stopped = stopped.map(|s| *s);
                     let outcome = match stopped {
-                        Ok(WorkerState::Panicked) => Err(Error::new("runtime_shutdown_failed", "The COM thread panicked")),
+                        Ok(WorkerState::Panicked) => Err(Error::new(ErrorCode::RuntimeShutdownFailed, "The COM thread panicked")),
                         _ => Ok(()),
                     };
                     emit("runtime_shutdown_finished", self.status());
@@ -641,14 +641,14 @@ impl Runtime {
                 }
                 _ = abandoned.wait_for(Option::is_some) => {
                     return Err(Error::new(
-                        "runtime_shutdown_failed",
+                        ErrorCode::RuntimeShutdownFailed,
                         "The COM thread is blocked in a call that ignored cancellation and was abandoned; Control Expert may have to be closed manually.",
                     ));
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     emit("runtime_shutdown_timeout", self.status());
                     return Err(Error::new(
-                        "runtime_shutdown_timeout",
+                        ErrorCode::RuntimeShutdownTimeout,
                         format!(
                             "The COM thread did not stop within {} ms ({ENV_SHUTDOWN_TIMEOUT}); exiting without waiting for it.",
                             inner.options.shutdown_timeout.as_millis()
@@ -660,9 +660,32 @@ impl Runtime {
         }
     }
 }
+/// Collects every `$object` handle in a COM result, at any depth: `return`,
+/// `outputs`, arrays and nested objects.
+pub(crate) fn collect_objects(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(handle)) = map.get("$object") {
+                found.push(handle.clone());
+            }
+            for (key, nested) in map {
+                if key != "$object" {
+                    collect_objects(nested, found);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_objects(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn closing_error() -> Error {
     Error::new(
-        "runtime_shutting_down",
+        ErrorCode::RuntimeShuttingDown,
         "The runtime is shutting down; it accepts no new operations",
     )
 }
@@ -764,7 +787,7 @@ impl Inner {
         let timeout = self.options.com_timeout.unwrap_or_default();
         let (code, message) = if hung {
             (
-                "com_timeout",
+                ErrorCode::ComTimeout,
                 format!(
                     "The COM call did not return within {ENV_COM_TIMEOUT}={}s and ignored cancellation for another {}s. Its COM thread was abandoned and a fresh one started.",
                     timeout.as_secs_f64(),
@@ -773,7 +796,7 @@ impl Inner {
             )
         } else {
             (
-                "runtime_wedged",
+                ErrorCode::RuntimeWedged,
                 "This operation was queued behind a COM call that hung and never ran. The blocked COM thread was abandoned and a fresh one started.".to_owned(),
             )
         };
@@ -812,7 +835,7 @@ fn spawn_worker(
                 com_timeout,
             )
         })
-        .map_err(|e| Error::new("runtime_start_failed", e.to_string()))?;
+        .map_err(|e| Error::new(ErrorCode::RuntimeStartFailed, e.to_string()))?;
     Ok(Current {
         shared,
         tx: Some(tx),
@@ -834,7 +857,7 @@ fn spawn_watchdog(inner: Weak<Inner>, tick: Duration) -> Result<()> {
             }
         })
         .map(|_| ())
-        .map_err(|e| Error::new("runtime_start_failed", e.to_string()))
+        .map_err(|e| Error::new(ErrorCode::RuntimeStartFailed, e.to_string()))
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -846,7 +869,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 fn panic_error(context: &str, payload: &(dyn Any + Send)) -> Error {
     let mut error = Error::new(
-        "internal_error",
+        ErrorCode::InternalError,
         format!(
             "Internal error in {context}: {}. The COM thread recovered; references created by this operation were released.",
             panic_message(payload)
@@ -858,7 +881,7 @@ fn panic_error(context: &str, payload: &(dyn Any + Send)) -> Error {
 fn timeout_error(error: Error, timeout: Option<Duration>) -> Error {
     let seconds = timeout.unwrap_or_default().as_secs_f64();
     let mut timed_out = Error::new(
-        "com_timeout",
+        ErrorCode::ComTimeout,
         format!(
             "The COM call exceeded {ENV_COM_TIMEOUT}={seconds}s and was cancelled: {}",
             error.message

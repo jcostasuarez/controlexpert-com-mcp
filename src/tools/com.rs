@@ -27,7 +27,7 @@ impl Server {
         &self,
         Parameters(p): Parameters<ProjectInfoParams>,
     ) -> CallToolResult {
-        self.result(project_ops::project_info(self, p).await)
+        self.result(project_ops::project_info(&self.session, p).await)
     }
 
     #[rmcp::tool(
@@ -47,14 +47,14 @@ impl Server {
             run_async_with_ctx(
                 &ctx,
                 "ce_project_export_xef",
-                project_ops::project_export_xef(self, p),
+                project_ops::project_export_xef(&self.session, p),
             )
             .await,
         )
     }
 
     #[rmcp::tool(
-        description = "High-level COM helper: runs IProject.Analyze on the open project (always allowed by policy) and returns the updated build state. Automatically releases intermediate handles.",
+        description = "High-level COM helper: runs IProject.Analyze on the open project (always allowed by policy) and returns the updated build state. Takes write access and gives it back; pass `project` if you already hold a write-access IProject handle.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn ce_project_analyze(
@@ -66,7 +66,7 @@ impl Server {
             run_async_with_ctx(
                 &ctx,
                 "ce_project_analyze",
-                project_ops::project_analyze(self, p),
+                project_ops::project_analyze(&self.session, p),
             )
             .await,
         )
@@ -81,11 +81,16 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ProjectSaveParams>,
     ) -> CallToolResult {
-        if let Err(e) = self.path_policy.require_writable("ce_project_save") {
+        if let Err(e) = self.session.path_policy.require_writable("ce_project_save") {
             return self.result(Err(e));
         }
         self.result(
-            run_async_with_ctx(&ctx, "ce_project_save", project_ops::project_save(self, p)).await,
+            run_async_with_ctx(
+                &ctx,
+                "ce_project_save",
+                project_ops::project_save(&self.session, p),
+            )
+            .await,
         )
     }
 
@@ -94,7 +99,7 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     async fn ce_probe(&self) -> CallToolResult {
-        self.result(match self.require_runtime() {
+        self.result(match self.session.require_runtime() {
             Ok(rt) => rt.execute(Action::Probe).await,
             Err(e) => Err(e),
         })
@@ -105,7 +110,7 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     fn ce_runtime_status(&self) -> CallToolResult {
-        self.result(self.require_runtime().map(|rt| rt.status()))
+        self.result(self.session.require_runtime().map(|rt| rt.status()))
     }
 
     #[rmcp::tool(
@@ -122,7 +127,7 @@ impl Server {
         Parameters(p): Parameters<Session>,
     ) -> CallToolResult {
         let r = run_async_with_ctx(&ctx, "ce_session_start", async {
-            let rt = self.require_runtime()?;
+            let rt = self.session.require_runtime()?;
             if p.file_path
                 .as_ref()
                 .is_some_and(|raw| !is_strictly_absolute(Path::new(raw)))
@@ -143,7 +148,7 @@ impl Server {
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn ce_viewer_open(&self, Parameters(p): Parameters<Handle>) -> CallToolResult {
-        self.result(match self.require_runtime() {
+        self.result(match self.session.require_runtime() {
             Ok(rt) => rt.execute(Action::ViewerOpen { handle: p.handle }).await,
             Err(e) => Err(e),
         })
@@ -154,10 +159,14 @@ impl Server {
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn ce_object_create(&self, Parameters(p): Parameters<Create>) -> CallToolResult {
-        if let Err(e) = self.path_policy.require_writable("ce_object_create") {
+        if let Err(e) = self
+            .session
+            .path_policy
+            .require_writable("ce_object_create")
+        {
             return self.result(Err(e));
         }
-        self.result(match self.require_runtime() {
+        self.result(match self.session.require_runtime() {
             Ok(rt) => {
                 rt.execute(Action::Create {
                     class_id: p.class_id,
@@ -177,7 +186,11 @@ impl Server {
         )
     )]
     async fn ce_api_call(&self, Parameters(p): Parameters<Call>) -> CallToolResult {
-        self.result(self.invoke_api_call(p.handle, &p.api_id, p.arguments).await)
+        self.result(
+            self.session
+                .invoke_api_call(p.handle, &p.api_id, p.arguments)
+                .await,
+        )
     }
 
     #[rmcp::tool(
@@ -189,7 +202,7 @@ impl Server {
         )
     )]
     async fn ce_object_query(&self, Parameters(p): Parameters<Query>) -> CallToolResult {
-        self.result(match self.require_runtime() {
+        self.result(match self.session.require_runtime() {
             Ok(rt) => {
                 rt.execute(Action::Query {
                     handle: p.handle,
@@ -206,7 +219,7 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     async fn ce_objects(&self) -> CallToolResult {
-        self.result(match self.require_runtime() {
+        self.result(match self.session.require_runtime() {
             Ok(rt) => rt.execute(Action::Objects).await,
             Err(e) => Err(e),
         })
@@ -221,7 +234,7 @@ impl Server {
         )
     )]
     async fn ce_object_release(&self, Parameters(p): Parameters<Handle>) -> CallToolResult {
-        self.result(match self.require_runtime() {
+        self.result(match self.session.require_runtime() {
             Ok(rt) => rt.execute(Action::Release { handle: p.handle }).await,
             Err(e) => Err(e),
         })
@@ -236,7 +249,7 @@ impl Server {
         )
     )]
     async fn ce_reset(&self) -> CallToolResult {
-        self.result(match self.require_runtime() {
+        self.result(match self.session.require_runtime() {
             Ok(rt) => rt.execute(Action::Reset).await,
             Err(e) => Err(e),
         })

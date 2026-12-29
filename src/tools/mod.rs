@@ -49,41 +49,6 @@ pub const MIN_MAX_RESPONSE_BYTES: usize = 512;
 /// pointing to `structuredContent` instead of duplicating the full JSON payload.
 pub const INLINE_TEXT_JSON_THRESHOLD: usize = 4 * 1024;
 
-/// Shared uniform pagination metadata across list-returning MCP tools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct PageMeta {
-    pub total: usize,
-    pub offset: usize,
-    pub limit: usize,
-    pub returned: usize,
-    pub truncated: bool,
-    pub next_offset: Option<usize>,
-}
-
-impl PageMeta {
-    pub fn new(total: usize, offset: usize, limit: usize, returned: usize) -> Self {
-        let truncated = offset.saturating_add(returned) < total;
-        let next_offset = truncated.then_some(offset.saturating_add(returned));
-        Self {
-            total,
-            offset,
-            limit,
-            returned,
-            truncated,
-            next_offset,
-        }
-    }
-
-    pub fn insert_into(self, map: &mut serde_json::Map<String, Value>) {
-        map.insert("total".into(), json!(self.total));
-        map.insert("offset".into(), json!(self.offset));
-        map.insert("limit".into(), json!(self.limit));
-        map.insert("returned".into(), json!(self.returned));
-        map.insert("truncated".into(), json!(self.truncated));
-        map.insert("next_offset".into(), json!(self.next_offset));
-    }
-}
-
 pub fn parse_max_response_bytes(raw: Option<&str>) -> usize {
     raw.and_then(|s| s.trim().parse::<usize>().ok())
         .map(|n| n.max(MIN_MAX_RESPONSE_BYTES))
@@ -97,7 +62,8 @@ pub fn max_response_bytes_from_env() -> usize {
 
 /// Allowed exchange file extensions for offline batch / CSV import outputs.
 pub(crate) const EXCHANGE_WRITE_EXTS: &[&str] = &[
-    "xef", "zef", "xsy", "xfm", "xvm", "xdd", "xdb", "xst", "xbd", "xld", "xil", "xsc", "xtb",
+    "xef", "zef", "xsy", "xfm", "xvm", "xdd", "xdb", "xst", "xbd", "xld", "xil", "xsf", "xsc",
+    "xtb",
 ];
 
 /// Combines all modular `#[rmcp::tool_router]` routers into the full server router.
@@ -132,7 +98,7 @@ where
     T: Send + 'static,
 {
     if ctx.ct.is_cancelled() {
-        return Err(Error::from_code(
+        return Err(Error::new(
             ErrorCode::Cancelled,
             "Operation cancelled by MCP client",
         ));
@@ -140,13 +106,13 @@ where
     let permit = tokio::select! {
         biased;
         _ = ctx.ct.cancelled() => {
-            return Err(Error::from_code(
+            return Err(Error::new(
                 ErrorCode::Cancelled,
                 "Operation cancelled by MCP client",
             ));
         }
         acquired = sem.clone().acquire_owned() => {
-            acquired.map_err(|_| Error::from_code(ErrorCode::InternalError, "Blocking worker semaphore closed"))?
+            acquired.map_err(|_| Error::new(ErrorCode::InternalError, "Blocking worker semaphore closed"))?
         }
     };
     let progress_token = ctx.meta.get_progress_token();
@@ -171,14 +137,14 @@ where
         _ = ctx.ct.cancelled() => {
             cancel_flag.store(true, Ordering::Release);
             handle.abort();
-            return Err(Error::from_code(
+            return Err(Error::new(
                 ErrorCode::Cancelled,
                 "Operation cancelled by MCP client",
             ));
         }
         joined = &mut handle => match joined {
             Ok(res) => res,
-            Err(e) => Err(Error::from_code(
+            Err(e) => Err(Error::new(
                 ErrorCode::InternalError,
                 format!("{label} task failed: {e}"),
             )),
@@ -206,7 +172,7 @@ where
     Fut: std::future::Future<Output = CeResult<T>>,
 {
     if ctx.ct.is_cancelled() {
-        return Err(Error::from_code(
+        return Err(Error::new(
             ErrorCode::Cancelled,
             "Operation cancelled by MCP client",
         ));
@@ -225,7 +191,7 @@ where
     let outcome = tokio::select! {
         biased;
         _ = ctx.ct.cancelled() => {
-            return Err(Error::from_code(
+            return Err(Error::new(
                 ErrorCode::Cancelled,
                 "Operation cancelled by MCP client",
             ));
@@ -245,21 +211,6 @@ where
     outcome
 }
 
-const LIST_FIELD_KEYS: &[&str] = &[
-    "items",
-    "variables",
-    "sections",
-    "ddts",
-    "dfbs",
-    "references",
-    "reports",
-    "screens",
-    "broken",
-    "unused",
-    "objects",
-    "changes",
-];
-
 const TEXT_FIELD_KEYS: &[&str] = &["markdown", "csv", "svg", "text", "source"];
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -273,11 +224,109 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     i
 }
 
+fn json_len(value: &Value) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |s| s.len())
+}
+
+/// Longest non-empty list in the tree, skipping the paths in `done`.
+fn longest_list(value: &Value, path: &str, done: &[String], best: &mut Option<(usize, String)>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key = k.replace('~', "~0").replace('/', "~1");
+                longest_list(v, &format!("{path}/{key}"), done, best);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            if !done.iter().any(|d| d == path) {
+                let size = json_len(value);
+                if best.as_ref().is_none_or(|(b, _)| size > *b) {
+                    *best = Some((size, path.to_owned()));
+                }
+            }
+            for (i, v) in items.iter().enumerate() {
+                longest_list(v, &format!("{path}/{i}"), done, best);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cuts lists, the longest first, until the payload fits. Everything that is
+/// not a list (counters, flags, names) stays, and `truncated_lists` tells how
+/// many items each shortened list kept and had.
+fn shrink_lists(root: &mut Value, budget: usize) {
+    // Room for the entry each cut adds to `truncated_lists`.
+    const NOTE: usize = 160;
+    const MAX_CUTS: usize = 32;
+    let mut done: Vec<String> = Vec::new();
+    while done.len() < MAX_CUTS {
+        let current = json_len(root);
+        if current <= budget {
+            return;
+        }
+        let mut best = None;
+        longest_list(root, "", &done, &mut best);
+        let Some((size, path)) = best else { return };
+        let Some(Value::Array(items)) = root.pointer_mut(&path) else {
+            return;
+        };
+        let total = items.len();
+        // What may remain of this list once the rest of the payload is counted.
+        let room = budget.saturating_sub(current - size + NOTE + path.len());
+        let mut used = 2;
+        let mut keep = 0;
+        for item in items.iter() {
+            used += json_len(item) + 1;
+            if used > room {
+                break;
+            }
+            keep += 1;
+        }
+        // An item that is too long because of its own lists is kept, and those
+        // are cut in the next rounds.
+        let mut inner = None;
+        if keep == 0 {
+            longest_list(&items[0], "", &[], &mut inner);
+            keep = usize::from(inner.is_some());
+        }
+        items.truncate(keep);
+        note_cut(root, &path, keep, total);
+        done.push(path);
+    }
+}
+
+fn note_cut(root: &mut Value, path: &str, keep: usize, total: usize) {
+    if keep == total {
+        return;
+    }
+    // A paginated list keeps `returned` and `next_offset` true to its content.
+    if let Some((parent, _)) = path.rsplit_once('/')
+        && let Some(Value::Object(owner)) = root.pointer_mut(parent)
+        && owner.get("returned").and_then(Value::as_u64) == Some(total as u64)
+    {
+        owner.insert("returned".into(), json!(keep));
+        if owner.contains_key("next_offset") {
+            let offset = owner.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            owner.insert("next_offset".into(), json!(offset + keep as u64));
+        }
+    }
+    let name = path.trim_start_matches('/').replace('/', ".");
+    let note = json!({"returned": keep, "total": total});
+    match root.get_mut("truncated_lists") {
+        Some(Value::Object(notes)) => {
+            notes.insert(name, note);
+        }
+        _ => root["truncated_lists"] = json!({ name: note }),
+    }
+}
+
 /// Enforces the global response byte budget on a JSON tool payload.
 ///
-/// If the serialized payload exceeds `max_bytes`, shrinks large list or text fields
-/// cleanly (or summarizes oversized nested structures) and annotates the result with
-/// `truncated: true`, `byte_length`, `max_response_bytes`, and `truncation_hint`.
+/// If the serialized payload exceeds `max_bytes`, shortens the longest lists at any
+/// depth, then long text fields, and annotates the result with `truncated: true`,
+/// `truncated_lists`, `byte_length`, `max_response_bytes`, and `truncation_hint`.
+/// Counters are never dropped to make room.
 pub fn enforce_response_budget(value: Value, max_bytes: usize) -> (Value, String) {
     let budget = max_bytes.max(MIN_MAX_RESPONSE_BYTES);
     let raw = serde_json::to_string(&value).unwrap_or_default();
@@ -295,65 +344,12 @@ pub fn enforce_response_budget(value: Value, max_bytes: usize) -> (Value, String
         map.insert("max_response_bytes".into(), json!(budget));
         map.insert("truncation_hint".into(), json!(hint));
 
-        // 1. Try shrinking known array fields (largest serialized array first).
-        let mut array_candidates: Vec<(&'static str, usize)> = LIST_FIELD_KEYS
-            .iter()
-            .filter_map(|&k| {
-                let arr = map.get(k)?.as_array()?;
-                if arr.is_empty() {
-                    return None;
-                }
-                let sz = serde_json::to_string(arr).map_or(0, |s| s.len());
-                Some((k, sz))
-            })
-            .collect();
-        array_candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
-
-        for (key, _) in array_candidates {
-            let current_len = serde_json::to_string(&map).map_or(usize::MAX, |s| s.len());
-            if current_len <= budget {
-                break;
-            }
-            let Some(Value::Array(orig_arr)) = map.remove(key) else {
-                continue;
-            };
-            let offset_val = map.get("offset").and_then(Value::as_u64);
-            let has_returned = map.contains_key("returned");
-            let has_next_offset = map.contains_key("next_offset");
-
-            let mut lo = 0usize;
-            let mut hi = orig_arr.len();
-            let mut best = 0usize;
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                map.insert(key.into(), Value::Array(orig_arr[..mid].to_vec()));
-                if has_returned {
-                    map.insert("returned".into(), json!(mid));
-                }
-                if has_next_offset {
-                    let next = offset_val.map(|o| o.saturating_add(mid as u64));
-                    map.insert("next_offset".into(), json!(next));
-                }
-                let sz = serde_json::to_string(&map).map_or(usize::MAX, |s| s.len());
-                if sz <= budget {
-                    best = mid;
-                    lo = mid + 1;
-                } else if mid == 0 {
-                    break;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-
-            map.insert(key.into(), Value::Array(orig_arr[..best].to_vec()));
-            if has_returned {
-                map.insert("returned".into(), json!(best));
-            }
-            if has_next_offset {
-                let next = offset_val.map(|o| o.saturating_add(best as u64));
-                map.insert("next_offset".into(), json!(next));
-            }
-        }
+        // 1. Shorten the longest lists, wherever they are nested.
+        let mut root = Value::Object(map);
+        shrink_lists(&mut root, budget);
+        let Value::Object(map) = root else {
+            unreachable!()
+        };
 
         let after_arrays = Value::Object(map);
         let serialized = serde_json::to_string(&after_arrays).unwrap_or_default();
@@ -431,6 +427,17 @@ pub fn enforce_response_budget(value: Value, max_bytes: usize) -> (Value, String
                     compact.insert(k, v);
                 }
                 _ => {
+                    // Counters and flags of a nested report outlive its lists.
+                    if let Value::Object(nested) = &v {
+                        let kept: serde_json::Map<String, Value> = nested
+                            .iter()
+                            .filter(|(_, v)| v.is_number() || v.is_boolean())
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        if !kept.is_empty() {
+                            compact.insert(k.clone(), Value::Object(kept));
+                        }
+                    }
                     omitted.push(k);
                 }
             }
@@ -564,7 +571,7 @@ pub(crate) fn parse_limit(limit: Option<usize>, default: usize, max: usize) -> C
 
 pub(crate) fn check_cancelled(cancel: &AtomicBool) -> CeResult<()> {
     if cancel.load(Ordering::Acquire) {
-        Err(Error::from_code(
+        Err(Error::new(
             ErrorCode::Cancelled,
             "Operation cancelled by MCP client",
         ))

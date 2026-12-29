@@ -6,15 +6,14 @@ use crate::{
     error::Error,
     server::Server,
     server_params::{
-        XefCrossRefParams, XefDiffParams, XefFilterParams, XefPathParam, XefRenamePreviewParams,
-        XefSectionReadParams, XefSectionsParams, XefStLintParams, XefValidateParams,
-        XefVariableLookupParams, XefVariablesParams, XefXsdValidateParams,
+        XefDiffParams, XefFilterParams, XefPathParam, XefRenamePreviewParams, XefSectionReadParams,
+        XefStLintParams, XefValidateParams, XefVariableLookupParams, XefXsdValidateParams,
     },
     tools::{load_xef_from_cache, parse_limit, run_blocking_with_ctx},
     xef::{
         self,
         diff::diff_projects,
-        query,
+        query::{self, XefCrossRefParams, XefSectionsParams, XefVariablesParams},
         validate::{ValidateOptions, diff_validations, validate_project},
         xref::{rename_preview, unused_audit},
         xsd::validate_against_xsd,
@@ -38,7 +37,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefPathParam>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_overview", move |_| {
                 let (doc, cached, path) = load_xef_from_cache(&cache, &p.path)?;
@@ -60,7 +59,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefPathParam>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_hardware", move |_| {
                 let (doc, cached, path) = load_xef_from_cache(&cache, &p.path)?;
@@ -83,7 +82,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefVariablesParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_variables", move |_| {
                 let limit = parse_limit(p.limit, 100, 500)?;
@@ -103,7 +102,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefVariableLookupParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
@@ -127,7 +126,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefFilterParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_ddts", move |_| {
                 let limit = parse_limit(p.limit, 100, 500)?;
@@ -147,7 +146,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefFilterParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_dfbs", move |_| {
                 let limit = parse_limit(p.limit, 100, 500)?;
@@ -173,7 +172,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefSectionsParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_sections", move |_| {
                 let limit = parse_limit(p.limit, 100, 500)?;
@@ -193,7 +192,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefSectionReadParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_section_read", move |_| {
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
@@ -212,7 +211,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefStLintParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_st_lint", move |_| {
                 let limit = parse_limit(p.limit, 100, 500)?;
@@ -242,7 +241,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefCrossRefParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
@@ -267,7 +266,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefPathParam>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_unused_audit", move |_| {
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
@@ -286,7 +285,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefRenamePreviewParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
@@ -310,7 +309,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefValidateParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_validate", move |_| {
                 let (doc, cached, path) = load_xef_from_cache(&cache, &p.path)?;
@@ -321,11 +320,12 @@ impl Server {
                         include_unused: p.include_unused,
                     },
                 );
-                Ok(json!({
-                    "path": path.to_string_lossy(),
-                    "cache_hit": cached,
-                    "report": report
-                }))
+                let limit = parse_limit(p.limit, 200, 1000)?;
+                let mut out =
+                    query::validation_page(report, p.severity.as_deref(), p.offset, limit)?;
+                out["path"] = json!(path.to_string_lossy());
+                out["cache_hit"] = json!(cached);
+                Ok(out)
             })
             .await,
         )
@@ -340,7 +340,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefDiffParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_validate_diff", move |_| {
                 let (doc_a, _, _) = load_xef_from_cache(&cache, &p.path_a)?;
@@ -404,7 +404,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefDiffParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
+        let cache = self.session.xef_cache.clone();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_diff", move |_| {
                 let (doc_a, _, _) = load_xef_from_cache(&cache, &p.path_a)?;

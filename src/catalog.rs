@@ -1,5 +1,5 @@
 use crate::{
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
     policy::{ExecutionPolicy, Restriction, restriction as classify_restriction},
     suggest::format_suggestions,
     versions::Profile,
@@ -127,6 +127,11 @@ impl PolicySummary {
                 allowed: policy.allow_plc_connection,
                 simulator_exempt: Some(simulator_exempt),
             },
+            Restriction::SimulatorEndpoint => Self {
+                restriction: Some("simulator_endpoint"),
+                allowed: true,
+                simulator_exempt: Some(true),
+            },
             Restriction::PlcWrite { simulator_exempt } => Self {
                 restriction: Some("plc_write"),
                 allowed: policy.allow_plc_write,
@@ -213,7 +218,7 @@ fn collect_searchable_strings(v: &Value, out: &mut String) {
 impl Catalog {
     pub fn load(profile: Profile) -> Result<Self> {
         let document: Value = serde_json::from_str(profile.catalog_json)
-            .map_err(|e| Error::new("invalid_catalog", e.to_string()))?;
+            .map_err(|e| Error::new(ErrorCode::InvalidCatalog, e.to_string()))?;
         let mut cat = Self {
             profile,
             document,
@@ -227,7 +232,7 @@ impl Catalog {
         };
         for i in cat.document["interfaces"]
             .as_array()
-            .ok_or_else(|| Error::new("invalid_catalog", "Missing interfaces"))?
+            .ok_or_else(|| Error::new(ErrorCode::InvalidCatalog, "Missing interfaces"))?
         {
             let id = text(i, "id")?;
             cat.interfaces.insert(
@@ -244,7 +249,7 @@ impl Catalog {
         }
         for f in cat.document["functions"]
             .as_array()
-            .ok_or_else(|| Error::new("invalid_catalog", "Missing functions"))?
+            .ok_or_else(|| Error::new(ErrorCode::InvalidCatalog, "Missing functions"))?
         {
             let id = text(f, "id")?;
             let op = Operation {
@@ -255,20 +260,20 @@ impl Catalog {
                 kind: text(f, "kind")?,
                 dispid: f["com"]["dispid"]
                     .as_i64()
-                    .ok_or_else(|| Error::new("invalid_catalog", "Invalid DISPID"))?
+                    .ok_or_else(|| Error::new(ErrorCode::InvalidCatalog, "Invalid DISPID"))?
                     as i32,
                 invoke_kind: text(&f["com"], "invoke_kind")?,
                 parameters: serde_json::from_value(f["io"]["parameters"].clone())
-                    .map_err(|e| Error::new("invalid_catalog", e.to_string()))?,
+                    .map_err(|e| Error::new(ErrorCode::InvalidCatalog, e.to_string()))?,
                 return_type: serde_json::from_value(f["io"]["return"]["com_type"].clone())
-                    .map_err(|e| Error::new("invalid_catalog", e.to_string()))?,
+                    .map_err(|e| Error::new(ErrorCode::InvalidCatalog, e.to_string()))?,
                 original: Arc::new(f.clone()),
             };
             if !cat.interfaces.contains_key(&op.interface)
                 || cat.operations.insert(id, op).is_some()
             {
                 return Err(Error::new(
-                    "invalid_catalog",
+                    ErrorCode::InvalidCatalog,
                     "Missing interface or duplicate ID",
                 ));
             }
@@ -277,7 +282,7 @@ impl Catalog {
             cat.aliases.insert(
                 text(a, "id")?,
                 serde_json::from_value(a["com_type"].clone())
-                    .map_err(|e| Error::new("invalid_catalog", e.to_string()))?,
+                    .map_err(|e| Error::new(ErrorCode::InvalidCatalog, e.to_string()))?,
             );
         }
         for e in cat.document["enumerations"]
@@ -401,14 +406,14 @@ impl Catalog {
     pub fn operation(&self, id: &str) -> Result<&Operation> {
         self.operations.get(id).ok_or_else(|| {
             let sug = format_suggestions(id, self.operations.keys());
-            Error::new("api_not_found", format!("Unknown API: {id}{sug}"))
+            Error::new(ErrorCode::ApiNotFound, format!("Unknown API: {id}{sug}"))
         })
     }
     pub fn interface(&self, id: &str) -> Result<&Interface> {
         self.interfaces.get(id).ok_or_else(|| {
             let sug = format_suggestions(id, self.interfaces.keys());
             Error::new(
-                "interface_not_found",
+                ErrorCode::InterfaceNotFound,
                 format!("Unknown interface: {id}{sug}"),
             )
         })
@@ -428,7 +433,7 @@ impl Catalog {
                         .filter_map(|c| c["id"].as_str()),
                 );
                 Error::new(
-                    "class_not_found",
+                    ErrorCode::ClassNotFound,
                     format!("Uncatalogued coclass: {id}{sug}"),
                 )
             })
@@ -723,5 +728,5 @@ fn text(v: &Value, key: &str) -> Result<String> {
     v[key]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| Error::new("invalid_catalog", format!("Missing field {key}")))
+        .ok_or_else(|| Error::new(ErrorCode::InvalidCatalog, format!("Missing field {key}")))
 }
