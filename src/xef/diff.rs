@@ -1,6 +1,9 @@
-//! Semantic comparison between two Control Expert exchange files (`.XEF`/`.ZEF`/`.XSY`/`.XFM`).
+//! Comparison of two Control Expert exchange files (`.XEF`/`.ZEF`/`.XSY`/`.XFM`): what changes
+//! the logic, what may change the execution order and what is only comments or drawing. The
+//! contents of each part come from [`super::parts`].
 
 use super::model::{ProjectDoc, SectionDef, Variable};
+use super::parts::{Part, PartKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,9 +25,36 @@ pub struct SectionChange {
     pub diff_preview: Vec<String>,
 }
 
+/// One part of the project that is not the same in both files.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PartChange {
+    /// `section`, `dfb`, `ddt`, `variable`, `task`, `configuration`, `settings`, `screen`,
+    /// `animation_table`, `functional_module` or `library_block`.
+    pub kind: String,
+    pub name: String,
+    /// `added`, `removed` or `modified`.
+    pub change: String,
+    /// What was there (`- `) and what is there now (`+ `).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DiffSummary {
+    /// Nothing differs, not even a comment or the drawing. Dates are not compared.
     pub identical: bool,
+    /// `identical`, `same_logic`, `order_may_change` or `different_logic`.
+    pub verdict: String,
+    /// The verdict in words, with what else changed.
+    pub explanation: String,
+    pub logic_changed: usize,
+    pub order_changed: usize,
+    pub comments_changed: usize,
+    pub drawing_changed: usize,
+    pub configuration_changed: usize,
+    pub operator_changed: usize,
+    pub organization_changed: usize,
+    pub library_changed: usize,
     pub variables_added: usize,
     pub variables_removed: usize,
     pub variables_modified: usize,
@@ -46,6 +76,31 @@ pub struct DiffSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectDiff {
     pub summary: DiffSummary,
+    /// Sections, DFBs, DDTs, variables and tasks that do something different.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logic_changes: Vec<PartChange>,
+    /// FBD sections with the same blocks and wires where a network that writes a variable moved
+    /// past another that uses it. Unconnected networks run from top to bottom.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_changes: Vec<PartChange>,
+    /// Hardware, network and project settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configuration_changes: Vec<PartChange>,
+    /// Operator screens and animation tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_changes: Vec<PartChange>,
+    /// Functional modules and the sections in each one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub organization_changes: Vec<PartChange>,
+    /// Same logic, different comments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comment_changes: Vec<String>,
+    /// Same logic, blocks or texts in another place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawing_changes: Vec<String>,
+    /// Definitions of library blocks, which Control Expert adds, removes and updates by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_changes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub metadata_changes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -119,251 +174,369 @@ pub fn diff_projects(a: &ProjectDoc, b: &ProjectDoc, summary_only: bool) -> Proj
         ));
     }
 
-    // Variables
-    let map_a: BTreeMap<String, &Variable> = a
-        .variables
-        .iter()
-        .map(|v| (v.name.to_ascii_uppercase(), v))
-        .collect();
-    let map_b: BTreeMap<String, &Variable> = b
-        .variables
-        .iter()
-        .map(|v| (v.name.to_ascii_uppercase(), v))
-        .collect();
-    let mut variables_added = Vec::new();
-    let mut variables_removed = Vec::new();
-    let mut variables_modified = Vec::new();
-    for (k, vb) in &map_b {
-        if let Some(va) = map_a.get(k) {
-            let mut ch = Vec::new();
-            if va.type_name != vb.type_name {
-                ch.push(format!("type: {} -> {}", va.type_name, vb.type_name));
-            }
-            if va.topological_address != vb.topological_address {
-                ch.push(format!(
-                    "address: {:?} -> {:?}",
-                    va.topological_address, vb.topological_address
-                ));
-            }
-            if va.initial_value != vb.initial_value {
-                ch.push(format!(
-                    "init: {:?} -> {:?}",
-                    va.initial_value, vb.initial_value
-                ));
-            }
-            if va.comment != vb.comment {
-                ch.push("comment changed".into());
-            }
-            if va.attributes != vb.attributes {
-                ch.push("attributes changed".into());
-            }
-            if !ch.is_empty() {
-                variables_modified.push(VarChange {
-                    name: vb.name.clone(),
-                    changes: ch,
-                });
-            }
-        } else {
-            variables_added.push(vb.name.clone());
-        }
-    }
-    for (k, va) in &map_a {
-        if !map_b.contains_key(k) {
-            variables_removed.push(va.name.clone());
-        }
-    }
-
-    // DDTs
-    let (ddts_added, ddts_removed, ddts_modified) = diff_named(
-        &a.ddts,
-        &b.ddts,
-        |d| &d.name,
-        |x, y| x.fields == y.fields && x.array_def == y.array_def && x.comment == y.comment,
-    );
-
-    // DFBs
-    let (dfbs_added, dfbs_removed, dfbs_modified) = diff_named(
-        &a.dfbs,
-        &b.dfbs,
-        |d| &d.name,
-        |x, y| {
-            x.inputs == y.inputs
-                && x.inouts == y.inouts
-                && x.outputs == y.outputs
-                && x.public_vars == y.public_vars
-                && x.private_vars == y.private_vars
-                && x.sections == y.sections
-        },
-    );
-
-    // Sections
-    let sec_a: BTreeMap<String, &SectionDef> = a
-        .sections
-        .iter()
-        .map(|s| (s.name.to_ascii_uppercase(), s))
-        .collect();
-    let sec_b: BTreeMap<String, &SectionDef> = b
-        .sections
-        .iter()
-        .map(|s| (s.name.to_ascii_uppercase(), s))
-        .collect();
-    let mut sections_added = Vec::new();
-    let mut sections_removed = Vec::new();
-    let mut sections_modified = Vec::new();
-    for (k, sb) in &sec_b {
-        if let Some(sa) = sec_a.get(k) {
-            if sa.language != sb.language || sa.body != sb.body || sa.task != sb.task {
-                let la = sa.body.text.as_deref().map_or(0, |t| t.lines().count());
-                let lb = sb.body.text.as_deref().map_or(0, |t| t.lines().count());
-                let preview = if summary_only {
-                    Vec::new()
-                } else {
-                    line_diff_preview(
-                        sa.body.text.as_deref().unwrap_or(""),
-                        sb.body.text.as_deref().unwrap_or(""),
-                        20,
-                    )
-                };
-                sections_modified.push(SectionChange {
-                    name: sb.name.clone(),
-                    language_a: sa.language.clone(),
-                    language_b: sb.language.clone(),
-                    lines_a: la,
-                    lines_b: lb,
-                    diff_preview: preview,
-                });
-            }
-        } else {
-            sections_added.push(sb.name.clone());
-        }
-    }
-    for (k, sa) in &sec_a {
-        if !sec_b.contains_key(k) {
-            sections_removed.push(sa.name.clone());
-        }
-    }
-
-    // Operator screens
-    let (screens_added, screens_removed, screens_modified) = diff_named(
-        &a.screens,
-        &b.screens,
-        |s| &s.name,
-        |x, y| x.objects == y.objects && x.width == y.width && x.height == y.height,
-    );
-
-    let summary = DiffSummary {
-        identical: metadata_changes.is_empty()
-            && hardware_changes.is_empty()
-            && variables_added.is_empty()
-            && variables_removed.is_empty()
-            && variables_modified.is_empty()
-            && ddts_added.is_empty()
-            && ddts_removed.is_empty()
-            && ddts_modified.is_empty()
-            && dfbs_added.is_empty()
-            && dfbs_removed.is_empty()
-            && dfbs_modified.is_empty()
-            && sections_added.is_empty()
-            && sections_removed.is_empty()
-            && sections_modified.is_empty()
-            && screens_added.is_empty()
-            && screens_removed.is_empty()
-            && screens_modified.is_empty(),
-        variables_added: variables_added.len(),
-        variables_removed: variables_removed.len(),
-        variables_modified: variables_modified.len(),
-        ddts_added: ddts_added.len(),
-        ddts_removed: ddts_removed.len(),
-        ddts_modified: ddts_modified.len(),
-        dfbs_added: dfbs_added.len(),
-        dfbs_removed: dfbs_removed.len(),
-        dfbs_modified: dfbs_modified.len(),
-        sections_added: sections_added.len(),
-        sections_removed: sections_removed.len(),
-        sections_modified: sections_modified.len(),
-        screens_added: screens_added.len(),
-        screens_removed: screens_removed.len(),
-        screens_modified: screens_modified.len(),
-        hardware_changed: !hardware_changes.is_empty(),
+    let parts = compare_parts(a, b);
+    let names = |group: &[PartChange], kind: PartKind, change: &str| -> Vec<String> {
+        group
+            .iter()
+            .filter(|c| c.kind == kind.as_str() && c.change == change)
+            .map(|c| c.name.clone())
+            .collect()
     };
+    let logic = |kind, change| names(&parts.logic, kind, change);
 
-    if summary_only {
-        return ProjectDiff {
-            summary,
-            metadata_changes,
-            hardware_changes,
-            variables_added: Vec::new(),
-            variables_removed: Vec::new(),
-            variables_modified: Vec::new(),
-            ddts_added: Vec::new(),
-            ddts_removed: Vec::new(),
-            ddts_modified: Vec::new(),
-            dfbs_added: Vec::new(),
-            dfbs_removed: Vec::new(),
-            dfbs_modified: Vec::new(),
-            sections_added: Vec::new(),
-            sections_removed: Vec::new(),
-            sections_modified: Vec::new(),
-            screens_added: Vec::new(),
-            screens_removed: Vec::new(),
-            screens_modified: Vec::new(),
-        };
-    }
+    let variables_modified: Vec<VarChange> = parts
+        .logic
+        .iter()
+        .filter(|c| c.kind == PartKind::Variable.as_str() && c.change == "modified")
+        .map(|c| describe_variable(a, b, c))
+        .collect();
+    let mut changed_sections: Vec<&PartChange> = parts
+        .logic
+        .iter()
+        .chain(&parts.order)
+        .filter(|c| c.kind == PartKind::Section.as_str() && c.change == "modified")
+        .collect();
+    changed_sections.sort_by(|x, y| x.name.cmp(&y.name));
+    let sections_modified: Vec<SectionChange> = changed_sections
+        .into_iter()
+        .filter_map(|c| describe_section(a, b, &c.name))
+        .collect();
+    let screens = |change| names(&parts.operator, PartKind::Screen, change);
 
-    ProjectDiff {
+    let order_only = parts.logic.is_empty() && !parts.order.is_empty();
+    let identical = metadata_changes.is_empty() && parts.is_empty();
+    let verdict = if identical {
+        "identical"
+    } else if !parts.logic.is_empty() {
+        "different_logic"
+    } else if order_only {
+        "order_may_change"
+    } else {
+        "same_logic"
+    };
+    let summary = DiffSummary {
+        identical,
+        verdict: verdict.to_owned(),
+        explanation: explain(verdict, &parts, metadata_changes.len()),
+        logic_changed: parts.logic.len(),
+        order_changed: parts.order.len(),
+        comments_changed: parts.comments.len(),
+        drawing_changed: parts.drawing.len(),
+        configuration_changed: parts.configuration.len(),
+        operator_changed: parts.operator.len(),
+        organization_changed: parts.organization.len(),
+        library_changed: parts.library.len(),
+        variables_added: logic(PartKind::Variable, "added").len(),
+        variables_removed: logic(PartKind::Variable, "removed").len(),
+        variables_modified: variables_modified.len(),
+        ddts_added: logic(PartKind::Ddt, "added").len(),
+        ddts_removed: logic(PartKind::Ddt, "removed").len(),
+        ddts_modified: logic(PartKind::Ddt, "modified").len(),
+        dfbs_added: logic(PartKind::Dfb, "added").len(),
+        dfbs_removed: logic(PartKind::Dfb, "removed").len(),
+        dfbs_modified: logic(PartKind::Dfb, "modified").len(),
+        sections_added: logic(PartKind::Section, "added").len(),
+        sections_removed: logic(PartKind::Section, "removed").len(),
+        sections_modified: sections_modified.len(),
+        screens_added: screens("added").len(),
+        screens_removed: screens("removed").len(),
+        screens_modified: screens("modified").len(),
+        hardware_changed: !hardware_changes.is_empty()
+            || parts
+                .configuration
+                .iter()
+                .any(|c| c.kind == PartKind::Configuration.as_str()),
+    };
+    let mut diff = ProjectDiff {
         summary,
         metadata_changes,
         hardware_changes,
-        variables_added,
-        variables_removed,
-        variables_modified,
-        ddts_added,
-        ddts_removed,
-        ddts_modified,
-        dfbs_added,
-        dfbs_removed,
-        dfbs_modified,
-        sections_added,
-        sections_removed,
-        sections_modified,
-        screens_added,
-        screens_removed,
-        screens_modified,
+        logic_changes: Vec::new(),
+        order_changes: Vec::new(),
+        configuration_changes: Vec::new(),
+        operator_changes: Vec::new(),
+        organization_changes: Vec::new(),
+        comment_changes: Vec::new(),
+        drawing_changes: Vec::new(),
+        library_changes: Vec::new(),
+        variables_added: Vec::new(),
+        variables_removed: Vec::new(),
+        variables_modified: Vec::new(),
+        ddts_added: Vec::new(),
+        ddts_removed: Vec::new(),
+        ddts_modified: Vec::new(),
+        dfbs_added: Vec::new(),
+        dfbs_removed: Vec::new(),
+        dfbs_modified: Vec::new(),
+        sections_added: Vec::new(),
+        sections_removed: Vec::new(),
+        sections_modified: Vec::new(),
+        screens_added: Vec::new(),
+        screens_removed: Vec::new(),
+        screens_modified: Vec::new(),
+    };
+    if summary_only {
+        return diff;
+    }
+    diff.variables_added = logic(PartKind::Variable, "added");
+    diff.variables_removed = logic(PartKind::Variable, "removed");
+    diff.variables_modified = variables_modified;
+    diff.ddts_added = logic(PartKind::Ddt, "added");
+    diff.ddts_removed = logic(PartKind::Ddt, "removed");
+    diff.ddts_modified = logic(PartKind::Ddt, "modified");
+    diff.dfbs_added = logic(PartKind::Dfb, "added");
+    diff.dfbs_removed = logic(PartKind::Dfb, "removed");
+    diff.dfbs_modified = logic(PartKind::Dfb, "modified");
+    diff.sections_added = logic(PartKind::Section, "added");
+    diff.sections_removed = logic(PartKind::Section, "removed");
+    diff.sections_modified = sections_modified;
+    diff.screens_added = screens("added");
+    diff.screens_removed = screens("removed");
+    diff.screens_modified = screens("modified");
+    // Variables have their own lists above.
+    diff.logic_changes = parts.logic;
+    diff.logic_changes
+        .retain(|c| c.kind != PartKind::Variable.as_str());
+    diff.order_changes = parts.order;
+    diff.configuration_changes = parts.configuration;
+    diff.operator_changes = parts.operator;
+    diff.organization_changes = parts.organization;
+    diff.comment_changes = parts.comments;
+    diff.drawing_changes = parts.drawing;
+    diff.library_changes = parts.library;
+    diff
+}
+
+#[derive(Default)]
+struct PartChanges {
+    logic: Vec<PartChange>,
+    order: Vec<PartChange>,
+    configuration: Vec<PartChange>,
+    operator: Vec<PartChange>,
+    organization: Vec<PartChange>,
+    comments: Vec<String>,
+    drawing: Vec<String>,
+    library: Vec<String>,
+}
+
+impl PartChanges {
+    fn is_empty(&self) -> bool {
+        self.logic.is_empty()
+            && self.order.is_empty()
+            && self.configuration.is_empty()
+            && self.operator.is_empty()
+            && self.organization.is_empty()
+            && self.comments.is_empty()
+            && self.drawing.is_empty()
+            && self.library.is_empty()
+    }
+
+    fn push(&mut self, part: &Part, change: &str, details: Vec<String>) {
+        let group = match part.kind {
+            k if k.is_program() => &mut self.logic,
+            PartKind::Screen | PartKind::AnimationTable => &mut self.operator,
+            PartKind::Module => &mut self.organization,
+            PartKind::Library => {
+                self.library.push(format!("{} {change}", part.name));
+                return;
+            }
+            _ => &mut self.configuration,
+        };
+        group.push(PartChange {
+            kind: part.kind.as_str().to_owned(),
+            name: part.name.clone(),
+            change: change.to_owned(),
+            details,
+        });
     }
 }
 
-fn diff_named<T>(
-    a: &[T],
-    b: &[T],
-    name_fn: impl Fn(&T) -> &str,
-    eq_fn: impl Fn(&T, &T) -> bool,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let ma: BTreeMap<String, &T> = a
-        .iter()
-        .map(|x| (name_fn(x).to_ascii_uppercase(), x))
-        .collect();
-    let mb: BTreeMap<String, &T> = b
-        .iter()
-        .map(|x| (name_fn(x).to_ascii_uppercase(), x))
-        .collect();
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    let mut modified = Vec::new();
-    for (k, vb) in &mb {
-        if let Some(va) = ma.get(k) {
-            if !eq_fn(va, vb) {
-                modified.push(name_fn(vb).to_owned());
-            }
-        } else {
-            added.push(name_fn(vb).to_owned());
+/// Parts by kind and name; a repeated name keeps its number.
+fn by_key(doc: &ProjectDoc) -> BTreeMap<(PartKind, String, usize), &Part> {
+    let mut map = BTreeMap::new();
+    for p in &doc.parts {
+        let name = p.name.to_ascii_uppercase();
+        let mut n = 0;
+        while map.contains_key(&(p.kind, name.clone(), n)) {
+            n += 1;
+        }
+        map.insert((p.kind, name, n), p);
+    }
+    map
+}
+
+fn compare_parts(a: &ProjectDoc, b: &ProjectDoc) -> PartChanges {
+    let (old, new) = (by_key(a), by_key(b));
+    let mut out = PartChanges::default();
+    for (key, pa) in &old {
+        let Some(pb) = new.get(key) else {
+            out.push(pa, "removed", Vec::new());
+            continue;
+        };
+        let label = format!("{} {}", pb.kind.as_str(), pb.name);
+        if pa.logic != pb.logic {
+            out.push(pb, "modified", line_changes(&pa.lines, &pb.lines));
+        } else if pa.order != pb.order {
+            out.order.push(PartChange {
+                kind: pb.kind.as_str().to_owned(),
+                name: pb.name.clone(),
+                change: "modified".into(),
+                details: line_changes(&pa.order_lines, &pb.order_lines),
+            });
+        }
+        if pa.comments != pb.comments {
+            out.comments.push(label.clone());
+        }
+        if pa.drawing != pb.drawing {
+            out.drawing.push(label);
         }
     }
-    for (k, va) in &ma {
-        if !mb.contains_key(k) {
-            removed.push(name_fn(va).to_owned());
+    for (key, pb) in &new {
+        if !old.contains_key(key) {
+            out.push(pb, "added", Vec::new());
         }
     }
-    (added, removed, modified)
+    out
+}
+
+/// Lines only in `old` (`- `) and only in `new` (`+ `).
+fn line_changes(old: &[String], new: &[String]) -> Vec<String> {
+    const MAX_LINES: usize = 20;
+    const MAX_CHARS: usize = 240;
+    let count = |lines: &[String]| {
+        let mut n: BTreeMap<String, usize> = BTreeMap::new();
+        for l in lines {
+            *n.entry(l.clone()).or_default() += 1;
+        }
+        n
+    };
+    let only = |lines: &[String], other: &[String], sign: char| -> Vec<String> {
+        let mut other = count(other);
+        lines
+            .iter()
+            .filter(|l| match other.get_mut(*l) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    false
+                }
+                _ => true,
+            })
+            .map(|l| {
+                let short: String = l.chars().take(MAX_CHARS).collect();
+                let more = if short.len() < l.len() { "..." } else { "" };
+                format!("{sign} {short}{more}")
+            })
+            .collect()
+    };
+    let removed = only(old, new, '-');
+    let added = only(new, old, '+');
+    if removed.is_empty() && added.is_empty() {
+        return vec!["The same elements are there, in another order or wired differently.".into()];
+    }
+    let total = removed.len() + added.len();
+    let half = MAX_LINES / 2;
+    let keep_removed = removed
+        .len()
+        .min(half.max(MAX_LINES.saturating_sub(added.len())));
+    let mut out: Vec<String> = removed.into_iter().take(keep_removed).collect();
+    let room = MAX_LINES - out.len();
+    out.extend(added.into_iter().take(room));
+    if out.len() < total {
+        out.push(format!("... and {} more lines", total - out.len()));
+    }
+    out
+}
+
+fn explain(verdict: &str, parts: &PartChanges, metadata: usize) -> String {
+    let main = match verdict {
+        "identical" => return "Both files are the same. Dates are not compared.".into(),
+        "different_logic" => "The program does something different",
+        "order_may_change" => {
+            "Same blocks and wires, but a network that writes a variable moved past another that uses it: they may run in another order"
+        }
+        _ => "Same logic",
+    };
+    let mut also = Vec::new();
+    for (n, what) in [
+        (parts.comments.len(), "comments"),
+        (parts.drawing.len(), "drawing"),
+        (parts.configuration.len(), "configuration"),
+        (parts.operator.len(), "screens or animation tables"),
+        (parts.organization.len(), "functional modules"),
+        (parts.library.len(), "library block definitions"),
+        (metadata, "project name or version"),
+    ] {
+        if n > 0 {
+            also.push(what);
+        }
+    }
+    if also.is_empty() {
+        format!("{main}.")
+    } else {
+        format!("{main}. Also changed: {}.", also.join(", "))
+    }
+}
+
+fn describe_variable(a: &ProjectDoc, b: &ProjectDoc, change: &PartChange) -> VarChange {
+    let find = |doc: &ProjectDoc| -> Option<Variable> {
+        doc.variables
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(&change.name))
+            .cloned()
+    };
+    let mut changes = Vec::new();
+    if let (Some(va), Some(vb)) = (find(a), find(b)) {
+        if va.type_name != vb.type_name {
+            changes.push(format!("type: {} -> {}", va.type_name, vb.type_name));
+        }
+        if va.topological_address != vb.topological_address {
+            changes.push(format!(
+                "address: {:?} -> {:?}",
+                va.topological_address, vb.topological_address
+            ));
+        }
+        if va.initial_value != vb.initial_value {
+            changes.push(format!(
+                "init: {:?} -> {:?}",
+                va.initial_value, vb.initial_value
+            ));
+        }
+    }
+    changes.extend(
+        change
+            .details
+            .iter()
+            .filter(|d| {
+                !["type: ", "address: ", "value: "]
+                    .iter()
+                    .any(|p| d[1..].trim_start().starts_with(p))
+            })
+            .cloned(),
+    );
+    VarChange {
+        name: change.name.clone(),
+        changes,
+    }
+}
+
+fn describe_section(a: &ProjectDoc, b: &ProjectDoc, name: &str) -> Option<SectionChange> {
+    let find = |doc: &'_ ProjectDoc| -> Option<SectionDef> {
+        doc.sections
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .cloned()
+    };
+    let (sa, sb) = (find(a)?, find(b)?);
+    let text = |s: &SectionDef| s.body.text.clone().unwrap_or_default();
+    let (ta, tb) = (text(&sa), text(&sb));
+    Some(SectionChange {
+        name: sb.name,
+        language_a: sa.language,
+        language_b: sb.language,
+        lines_a: ta.lines().count(),
+        lines_b: tb.lines().count(),
+        diff_preview: line_diff_preview(&ta, &tb, 20),
+    })
 }
 
 fn line_diff_preview(a: &str, b: &str, max_lines: usize) -> Vec<String> {

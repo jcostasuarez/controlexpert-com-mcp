@@ -6,6 +6,7 @@ pub mod doc;
 pub mod edit;
 pub mod model;
 pub mod parse;
+pub mod parts;
 pub mod pins;
 pub mod query;
 pub mod references;

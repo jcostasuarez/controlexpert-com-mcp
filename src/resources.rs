@@ -47,7 +47,7 @@ They support `.XEF` (full project XML), `.ZEF` (ZIP archive with `.xef` + DTM fi
 ## Atomic Offline Editing, Diff, CSV & Documentation
 - **`ce_xef_batch`**: Executes multiple steps (`variables`, `ddts`, `sections`, `anim_tables`, `dfb_sections`, `screens`) atomically in memory — including animation table CRUD, DFB internal ST/IL section updates, and `<IOScreen>` text replacement/variable rebinding. Optionally validates with `validate_after: true` (`fail_on_validation_errors: true` rolls back on any new error), verifies full roundtrip parse, and writes atomically to disk. Always test complex edits with `dry_run: true` first.
 - **`ce_xef_variables_csv`**: Exports variables to CSV or bulk-imports CSV into a `.XEF`/`.ZEF`/`.XSY` file (`replace_existing`, `dry_run`, `save_as`, `overwrite`).
-- **`ce_xef_diff`**: Semantic comparison between two `.XEF`/`.ZEF` files (`summary_only: true` for quick triage).
+- **`ce_xef_diff`**: Compares two `.XEF`/`.ZEF` files. `summary.verdict` tells a change of logic (`different_logic`) or of execution order (`order_may_change`) from one of comments, drawing, configuration or screens (`same_logic`). Compare what you built with its export from Control Expert to see what the import dropped (`summary_only: true` for quick triage).
 - **`ce_xef_doc_export`**: Generates Markdown technical documentation (with optional `save_to` so large docs don't consume context tokens).
 "#,
     },
