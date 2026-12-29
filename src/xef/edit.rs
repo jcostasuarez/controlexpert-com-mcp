@@ -5,6 +5,7 @@ use super::parse::{
     load_xml_from_path, normalize_xml_prolog_to_utf8, parse_file, parse_xml,
     validate_zef_entry_name,
 };
+use super::references::{Place, Slot, places_in};
 use super::st_lint::{is_valid_iec_identifier, length_note};
 use super::validate::{ValidateOptions, ValidationDiff, diff_validations, validate_project};
 use super::xref::build_cross_references;
@@ -399,11 +400,13 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                             ),
                         ));
                     }
-                    if let Some(owner) = structural_owner(&current, &existing.name)? {
+                    // Aliases, modules and whatever else a rename would have to change.
+                    let ties = reference_edits(&current, &existing.name, "")?;
+                    if let Some((place, ..)) = ties.first() {
                         return Err(Error::new(
                             "variable_in_use",
                             format!(
-                                "Refusing to delete `{}`: {owner}. Pass force=true to override.",
+                                "Refusing to delete `{}`: the project still names it ({place:?}). Pass force=true to override.",
                                 existing.name
                             ),
                         ));
@@ -2063,104 +2066,56 @@ fn remove_task_section_desc(xml: &str, section_name: &str) -> Result<String> {
     Ok(apply_edits(xml, edits))
 }
 
-/// `<attribute name="Alias" value="..."/>` of a structure or array element: the
-/// value is the name of the variable mapped onto that element.
-fn is_alias(node: roxmltree::Node) -> bool {
-    node.tag_name().name() == "attribute"
-        && node
-            .attribute("name")
-            .is_some_and(|n| n.eq_ignore_ascii_case("Alias"))
-        && node
-            .parent()
-            .is_some_and(|p| p.tag_name().name() == "instanceElementDesc")
-}
-
-/// What else holds the variable besides the logic: an element that has it as
-/// alias, or the hardware module whose Device DDT it is.
-fn structural_owner(xml: &str, name: &str) -> Result<Option<String>> {
+/// Edits that rename `old_name` wherever [`references`](super::references) lists a variable
+/// name. Content of `<FBSource>` (DFB definitions) is skipped because DFB locals and parameters
+/// live in their own scope.
+fn reference_edits(
+    xml: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<Vec<(Place, Range<usize>, String)>> {
     let doc = parse_doc(xml)?;
-    let is = |v: Option<&str>| v.is_some_and(|v| v.eq_ignore_ascii_case(name));
-    Ok(doc.root_element().descendants().find_map(|n| {
-        if is_alias(n) && is(n.attribute("value")) {
-            let owner = n
-                .ancestors()
-                .find(|a| a.tag_name().name() == "variables")
-                .and_then(|a| a.attribute("name"))
-                .unwrap_or("another variable");
-            Some(format!("it is the alias of an element of `{owner}`"))
-        } else if n.tag_name().name() == "deviceDDT" && is(n.attribute("implInstName")) {
-            Some("it is the Device DDT of a hardware module".to_owned())
-        } else {
-            None
-        }
-    }))
-}
-
-/// Attributes holding global-variable references, per element tag.
-fn reference_attrs_for(tag: &str) -> &'static [&'static str] {
-    match tag {
-        "inputVariable" | "outputVariable" => &["effectiveParameter"],
-        "contact" => &["contactVariableName", "transVarName"],
-        "coil" => &["coilVariableName", "transVarName"],
-        "elementDescription" | "varAnim" | "varPilot" => &["name"],
-        "FFBBlock" => &["instanceName", "execAfter"],
-        "sectionDesc" | "SRDesc" | "PouProgramDesc" => &["activationCondition"],
-        "deviceDDT" => &["implInstName"],
-        "linkSource" | "linkDestination" => &["parentObjectName"],
-        _ => &[],
-    }
-}
-
-/// Rewrites identifier references inside `<STSource>`, `<ILSource>`, FBD/LD attributes,
-/// animation tables, and `<IOScreen>` variable bindings. Content of `<FBSource>` (DFB definitions)
-/// is skipped because DFB locals/parameters live in their own scope.
-fn rewrite_variable_references(xml: &str, old_name: &str, new_name: &str) -> Result<String> {
-    let doc = parse_doc(xml)?;
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-
+    let mut edits = Vec::new();
     for node in doc.root_element().descendants().filter(|n| n.is_element()) {
-        if node
-            .ancestors()
-            .any(|a| a.is_element() && a.tag_name().name() == "FBSource")
-        {
-            continue;
-        }
-        let tag = node.tag_name().name();
-        match tag {
-            "STSource" | "ILSource" | "expression" | "statement" | "variableName" | "tVariable"
-            | "varName" => {
-                // Rewrite only the element content (raw text, CDATA sections and everything after
-                // XML comments) so the open/close tags and attributes stay byte-identical.
-                if let Some(content) = element_content_range(xml, node) {
+        for (place, slot) in places_in(node) {
+            if node.ancestors().any(|a| a.tag_name().name() == "FBSource") {
+                break;
+            }
+            match slot {
+                Slot::Content => {
+                    // Rewrite only the element content (raw text, CDATA sections and everything
+                    // after XML comments) so tags and attributes stay byte-identical.
+                    let Some(content) = element_content_range(xml, node) else {
+                        continue;
+                    };
                     let raw = &xml[content.clone()];
                     let rewritten = rewrite_raw_content(raw, &|text| {
                         replace_ident_case_insensitive(text, old_name, new_name)
                     });
                     if rewritten != raw {
-                        edits.push((content, rewritten));
+                        edits.push((place, content, rewritten));
                     }
                 }
-            }
-            _ => {
-                let attrs = if is_alias(node) {
-                    &["value"][..]
-                } else {
-                    reference_attrs_for(tag)
-                };
-                for attr_name in attrs {
-                    let Some(attr) = node.attribute_node(*attr_name) else {
+                Slot::Attr(name) => {
+                    let Some(attr) = node.attribute_node(name) else {
                         continue;
                     };
-                    let val = attr.value();
-                    let replaced = replace_ident_case_insensitive(val, old_name, new_name);
-                    if replaced != val {
-                        edits.push((attr.range_value(), xml_escape_attr(&replaced)));
+                    let replaced = replace_ident_case_insensitive(attr.value(), old_name, new_name);
+                    if replaced != attr.value() {
+                        edits.push((place, attr.range_value(), xml_escape_attr(&replaced)));
                     }
                 }
             }
         }
     }
+    Ok(edits)
+}
 
+fn rewrite_variable_references(xml: &str, old_name: &str, new_name: &str) -> Result<String> {
+    let edits = reference_edits(xml, old_name, new_name)?
+        .into_iter()
+        .map(|(_, range, text)| (range, text))
+        .collect();
     Ok(apply_edits(xml, edits))
 }
 

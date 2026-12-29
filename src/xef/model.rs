@@ -390,6 +390,9 @@ pub struct HardwareInfo {
     pub modules: Vec<HardwareModule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<CommNetwork>,
+    /// Variables created by the modules for their Device DDT.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_ddts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -570,6 +573,12 @@ impl ProjectDoc {
                 .map(|s| size_of::<String>() + s.capacity())
                 .sum::<usize>();
 
+        total += self
+            .hardware
+            .device_ddts
+            .iter()
+            .map(|s| size_of::<String>() + s.capacity())
+            .sum::<usize>();
         total += opt_str_bytes(&self.hardware.plc_family)
             + opt_str_bytes(&self.hardware.cpu_part_number)
             + opt_str_bytes(&self.hardware.cpu_version)

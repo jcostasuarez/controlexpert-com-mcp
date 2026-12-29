@@ -5,6 +5,7 @@
 use controlexpert_com_mcp::xef::{
     edit::{SectionEditOp, VariableEditOp, apply_section_ops, apply_variable_ops},
     parse::parse_xml,
+    references::{Place, Slot},
     validate::{ValidateOptions, validate_project},
     xref::{build_cross_references, rename_preview, unused_audit},
 };
@@ -308,4 +309,109 @@ fn identifiers_longer_than_32_characters_are_rejected() {
         found.is_some_and(|d| d.message.contains("32")),
         "{report:?}"
     );
+}
+
+/// Element holding `RUN_CMD` at `place`, wrapped so that the parser reaches it.
+fn sample(place: Place) -> String {
+    let at = place.position();
+    let tag = at.tags[0];
+    let element = match (place, at.slot) {
+        (Place::ElementAlias, _) => r#"<attribute name="Alias" value="RUN_CMD"/>"#.to_owned(),
+        (_, Slot::Attr(attr)) => format!(r#"<{tag} name="X" stepName="X" {attr}="RUN_CMD"/>"#)
+            .replace(r#"name="X" stepName="X" name="#, "name="),
+        (_, Slot::Content) => format!("<{tag}>RUN_CMD</{tag}>"),
+    };
+    let section = |kind: &str, body: String| {
+        format!(r#"<{kind}><identProgram name="Sec" type="section" task="MAST"/>{body}</{kind}>"#)
+    };
+    let fbd = |inside: String| {
+        section(
+            "program",
+            format!("<FBDSource><networkFBD>{inside}</networkFBD></FBDSource>"),
+        )
+    };
+    let ladder = |inside: String| {
+        section(
+            "program",
+            format!("<LDSource><networkLD><typeLine>{inside}</typeLine></networkLD></LDSource>"),
+        )
+    };
+    let chart = |inside: String| {
+        section(
+            "SFCProgram",
+            format!("<chartSource><networkSFC>{inside}</networkSFC></chartSource>"),
+        )
+    };
+    match place {
+        Place::StCode | Place::IlCode => section("program", element),
+        Place::FbdInstance | Place::FbdExecAfter => {
+            fbd(element.replace("/>", r#" typeName="TON"/>"#))
+        }
+        Place::FbdLinkEnd => fbd(format!("<linkFB>{element}</linkFB>")),
+        Place::FbdInput | Place::FbdOutput => fbd(format!(
+            r#"<FFBBlock instanceName="" typeName="AND"><descriptionFFB>{element}</descriptionFFB></FFBBlock>"#
+        )),
+        Place::LdContact | Place::LdCoil | Place::LdEdgeMemory => ladder(element),
+        Place::LdCompare => ladder(format!("<compareBlock>{element}</compareBlock>")),
+        Place::LdOperate => ladder(format!("<operateBlock>{element}</operateBlock>")),
+        Place::SfcTransition => chart(format!(
+            "<transition><transitionCondition>{element}</transitionCondition></transition>"
+        )),
+        Place::SfcAction => chart(format!(
+            r#"<step stepName="S"><action qualifier="N"><actionName>{element}</actionName></action></step>"#
+        )),
+        Place::SfcActionTime => chart(format!(
+            r#"<step stepName="S"><action qualifier="L"><actionName><sectionName>A</sectionName></actionName><tValue>{element}</tValue></action></step>"#
+        )),
+        Place::SfcStepTimes => chart(format!(r#"<step stepName="S">{element}</step>"#)),
+        Place::AnimationTable => format!(
+            r#"<animationTable name="T"><elementAnimTable>{element}</elementAnimTable></animationTable>"#
+        ),
+        Place::ScreenDisplay | Place::ScreenCommand => format!(
+            r#"<IOScreen><screen name="P"><object objectID="11" description="(1,2,3,4)">{element}</object></screen></IOScreen>"#
+        ),
+        Place::ActivationCondition => format!(
+            r#"<logicConf><resource><taskDesc task="MAST">{element}</taskDesc></resource></logicConf>"#
+        ),
+        Place::ElementAlias => format!(
+            r#"<dataBlock><variables name="CARD" typeName="T"><instanceElementDesc name="[0]">{element}</instanceElementDesc></variables></dataBlock>"#
+        ),
+        Place::ModuleDeviceDdt => format!("<IOConf>{element}</IOConf>"),
+    }
+}
+
+/// Rename, delete, cross-references and preview must agree on every place.
+#[test]
+fn every_listed_place_is_followed_by_all_the_operations() {
+    // They repeat a name that another place of the same network reports.
+    let repeated = [Place::FbdExecAfter, Place::FbdLinkEnd, Place::LdEdgeMemory];
+    for &place in Place::ALL {
+        let xml = format!(
+            r#"<FEFExchangeFile>{}<dataBlock><variables name="RUN_CMD" typeName="BOOL"/></dataBlock></FEFExchangeFile>"#,
+            sample(place)
+        );
+        let op = |op| apply_variable_ops(&xml, &[op]);
+        let (renamed, _) = op(VariableEditOp::Rename {
+            name: "RUN_CMD".into(),
+            new_name: "GO".into(),
+            update_references: true,
+        })
+        .unwrap();
+        assert!(!renamed.contains("RUN_CMD"), "{place:?}: {renamed}");
+        let refused = op(VariableEditOp::Delete {
+            name: "RUN_CMD".into(),
+            force: false,
+        });
+        assert_eq!(refused.unwrap_err().code, "variable_in_use", "{place:?}");
+
+        let doc = parse_xml(&xml).unwrap();
+        let used = !build_cross_references(&doc).references.is_empty();
+        let shown = rename_preview(&doc, "RUN_CMD", "GO").affected_sites;
+        assert_eq!(
+            used,
+            !place.is_structural() && !repeated.contains(&place),
+            "{place:?}"
+        );
+        assert_eq!(shown, usize::from(!repeated.contains(&place)), "{place:?}");
+    }
 }

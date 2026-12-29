@@ -387,7 +387,15 @@ pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
                     }
                 }
             }
-            "IOConf" => parse_io_conf(child, &mut proj.hardware),
+            "IOConf" => {
+                parse_io_conf(child, &mut proj.hardware);
+                proj.hardware.device_ddts.extend(
+                    child
+                        .descendants()
+                        .filter(|n| n.tag_name().name() == "deviceDDT")
+                        .filter_map(|n| opt_attr(n, "implInstName")),
+                );
+            }
             "comm" => parse_comm(child, &mut proj.hardware),
             "logicConf" => parse_logic_conf(child, &mut proj),
             "dataBlock" => {
