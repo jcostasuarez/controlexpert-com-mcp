@@ -908,6 +908,8 @@ mod tests {
         assert!(parse("--read-only").unwrap().unwrap().read_only);
     }
 
+    // Windows paths: elsewhere `\\` is not a separator.
+    #[cfg(windows)]
     #[test]
     fn parses_protect_allow_root_and_env_vars() {
         assert!(parse("--protect relative\\dir").is_err());
@@ -935,6 +937,8 @@ mod tests {
         assert_eq!(cfg.allowed_roots.len(), 2);
     }
 
+    // Windows paths: elsewhere `\\` is not a separator.
+    #[cfg(windows)]
     #[test]
     fn enforces_write_protection() {
         let protected = vec![PathBuf::from(r"C:\Protected\Plant")];

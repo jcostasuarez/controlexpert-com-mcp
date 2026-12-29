@@ -98,3 +98,30 @@ pub fn normalize_prolog_to_utf8(xml: &str) -> Cow<'_, str> {
     out.push_str(&stripped[value_start + value_len..]);
     Cow::Owned(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prolog_rewrites_any_non_utf8_encoding() {
+        let utf16 = r#"<?xml version="1.0" encoding="UTF-16"?><FEFExchangeFile/>"#;
+        assert_eq!(
+            normalize_prolog_to_utf8(utf16).as_ref(),
+            r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#
+        );
+        let win1252 =
+            r#"<?xml version="1.0" encoding="windows-1252" standalone="yes"?><FEFExchangeFile/>"#;
+        assert_eq!(
+            normalize_prolog_to_utf8(win1252).as_ref(),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><FEFExchangeFile/>"#
+        );
+        let iso = "<?xml version='1.0' encoding = 'ISO-8859-1'?><FEFExchangeFile/>";
+        assert_eq!(
+            normalize_prolog_to_utf8(iso).as_ref(),
+            "<?xml version='1.0' encoding = 'UTF-8'?><FEFExchangeFile/>"
+        );
+        let utf8 = r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#;
+        assert_eq!(normalize_prolog_to_utf8(utf8).as_ref(), utf8);
+    }
+}

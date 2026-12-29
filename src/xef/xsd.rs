@@ -1,5 +1,6 @@
 //! Official Control Expert XSD schema validator using the `.xsd` files shipped in `<install_dir>\SrcXmlSchema\`.
 
+#[cfg(windows)]
 use super::xml::normalize_prolog_to_utf8;
 use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
@@ -576,28 +577,6 @@ mod tests {
         assert_eq!(populated[1].severity, "warning");
         assert_eq!(populated[1].line, None);
         assert_eq!(populated[1].column, None);
-    }
-
-    #[test]
-    fn prolog_rewrites_any_non_utf8_encoding() {
-        let utf16 = r#"<?xml version="1.0" encoding="UTF-16"?><FEFExchangeFile/>"#;
-        assert_eq!(
-            normalize_prolog_to_utf8(utf16).as_ref(),
-            r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#
-        );
-        let win1252 =
-            r#"<?xml version="1.0" encoding="windows-1252" standalone="yes"?><FEFExchangeFile/>"#;
-        assert_eq!(
-            normalize_prolog_to_utf8(win1252).as_ref(),
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><FEFExchangeFile/>"#
-        );
-        let iso = "<?xml version='1.0' encoding = 'ISO-8859-1'?><FEFExchangeFile/>";
-        assert_eq!(
-            normalize_prolog_to_utf8(iso).as_ref(),
-            "<?xml version='1.0' encoding = 'UTF-8'?><FEFExchangeFile/>"
-        );
-        let utf8 = r#"<?xml version="1.0" encoding="UTF-8"?><FEFExchangeFile/>"#;
-        assert_eq!(normalize_prolog_to_utf8(utf8).as_ref(), utf8);
     }
 
     #[cfg(windows)]
