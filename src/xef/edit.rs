@@ -1435,7 +1435,10 @@ fn write_zef_file(
             let entry = archive
                 .by_index_raw(i)
                 .map_err(|e| zerr(&format!("read entry #{i}"), &e))?;
-            let name = entry.name().to_owned();
+            let name = entry
+                .name()
+                .map_err(|e| zerr(&format!("read name of entry #{i}"), &e))?
+                .into_owned();
             validate_zef_entry_name(&name)?;
             if name == xml_name {
                 continue;

@@ -541,7 +541,7 @@ fn zef_repack_preserves_binary_dtm_entries_byte_for_byte() {
     let mut seen = Vec::new();
     for i in 0..archive.len() {
         let mut e = archive.by_index(i).unwrap();
-        let name = e.name().to_owned();
+        let name = e.name().unwrap().into_owned();
         let mut data = Vec::new();
         e.read_to_end(&mut data).unwrap();
         match name.as_str() {

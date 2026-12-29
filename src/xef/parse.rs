@@ -119,7 +119,18 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
                 format!("Corrupt .ZEF entry #{i} in {}: {e}", path.display()),
             )
         })?;
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::InvalidXef,
+                    format!(
+                        "Could not read the name of entry #{i} in {}: {e}",
+                        path.display()
+                    ),
+                )
+            })?
+            .into_owned();
         validate_zef_entry_name(&name)?;
         if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
             continue;

@@ -17,6 +17,7 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 - **Project ownership in the simulator check (`src/runtime/windows.rs`)**: a project is traced to the application it came from, so a verified simulator transfer no longer depends on how the reference was obtained.
 
 ### Security
+- Dependencies with published advisories are updated: `zip` 2 to 9.10, `serde_json` and `tokio`. None of the affected `zip` functions (extracting to disk, encrypted entries) was in use.
 - Building while the application is connected to a PLC changes that PLC: it now also needs `CE_MCP_ALLOW_PLC_WRITE=1`.
 - Without `CE_MCP_ALLOW_PLC_CONNECTION=1` the simulator must be on this computer (loopback address, `TCPIP` driver). Writes always check it.
 
