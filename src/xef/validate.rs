@@ -1,8 +1,9 @@
 //! Fast offline pre-build static validator for Control Expert `.XEF`/`.ZEF`/`.XSY`/`.XFM` files,
 //! with topological address overlap detection, ST lint integration, validation diff, and SARIF 2.1.0 output.
 
-use super::model::{DdtDef, ProjectDoc, SectionBody, SfcPart};
-use super::st_lint::{is_builtin_type, is_valid_iec_identifier, length_note, lint_st};
+use super::model::{DdtDef, ProjectDoc};
+use super::st_lint::{is_builtin_type, is_valid_iec_identifier, length_note};
+use super::st_scope::st_units;
 use super::xref::build_cross_references;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -487,15 +488,6 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
 
     // Sections: duplicate names, orphan sections, FMId checks, ST & SFC ST lint
     let mut sec_seen: HashMap<String, String> = HashMap::new();
-    let mut st_scope = declared_vars_upper.clone();
-    for d in &doc.dfbs {
-        st_scope.insert(d.name.to_ascii_uppercase());
-    }
-    for s in &doc.sections {
-        st_scope.insert(s.name.to_ascii_uppercase());
-        collect_sfc_steps(&s.body, &mut st_scope);
-    }
-
     for sec in &doc.sections {
         let up = sec.name.to_ascii_uppercase();
         if let Some(prev) = sec_seen.insert(up.clone(), sec.name.clone()) {
@@ -540,102 +532,20 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
                 hint: None,
             });
         }
-        if opts.include_st_lint {
-            let scope = if doc.variables.is_empty() {
-                None
-            } else {
-                Some(&st_scope)
-            };
-            if sec.language == "ST"
-                && let Some(code) = &sec.body.text
-            {
-                let lint = lint_st(code, scope, Some(&constants_upper));
-                for d in lint.diagnostics {
-                    diags.push(ValidationDiagnostic {
-                        code: d.code,
-                        severity: d.severity,
-                        category: "st_lint".into(),
-                        location: format!("Section:{}:{}", sec.name, d.line),
-                        message: d.message,
-                        hint: d.hint,
-                    });
-                }
-            }
-            if !sec.body.sfc_parts.is_empty() {
-                lint_sfc_parts_st(
-                    &sec.body.sfc_parts,
-                    &format!("Section:{}", sec.name),
-                    scope,
-                    Some(&constants_upper),
-                    &mut diags,
-                );
-            }
-        }
     }
 
-    // DFB ST lint with strictly isolated DFB local scope & local constants
     if opts.include_st_lint {
-        let dfb_names_upper: HashSet<String> = doc
-            .dfbs
-            .iter()
-            .map(|d| d.name.to_ascii_uppercase())
-            .collect();
-
-        for dfb in &doc.dfbs {
-            let mut local_scope = dfb_names_upper.clone();
-            local_scope.insert(dfb.name.to_ascii_uppercase());
-            let mut local_constants: HashSet<String> = HashSet::new();
-
-            for v in dfb
-                .inputs
-                .iter()
-                .chain(&dfb.inouts)
-                .chain(&dfb.outputs)
-                .chain(&dfb.public_vars)
-                .chain(&dfb.private_vars)
-            {
-                let up = v.name.to_ascii_uppercase();
-                local_scope.insert(up.clone());
-                if v.is_constant() {
-                    local_constants.insert(up);
-                }
-            }
-            for v in &dfb.external_vars {
-                let up = v.name.to_ascii_uppercase();
-                local_scope.insert(up.clone());
-                if v.is_constant() || constants_upper.contains(&up) {
-                    local_constants.insert(up);
-                }
-            }
-            for sub in &dfb.sections {
-                collect_sfc_steps(&sub.body, &mut local_scope);
-            }
-
-            for sub in &dfb.sections {
-                if sub.language == "ST"
-                    && let Some(code) = sub.source.as_deref().or(sub.body.text.as_deref())
-                {
-                    let lint = lint_st(code, Some(&local_scope), Some(&local_constants));
-                    for d in lint.diagnostics {
-                        diags.push(ValidationDiagnostic {
-                            code: d.code,
-                            severity: d.severity,
-                            category: "st_lint".into(),
-                            location: format!("DFB:{}.{}:{}", dfb.name, sub.name, d.line),
-                            message: d.message,
-                            hint: d.hint,
-                        });
-                    }
-                }
-                if !sub.body.sfc_parts.is_empty() {
-                    lint_sfc_parts_st(
-                        &sub.body.sfc_parts,
-                        &format!("DFB:{}.{}", dfb.name, sub.name),
-                        Some(&local_scope),
-                        Some(&local_constants),
-                        &mut diags,
-                    );
-                }
+        for unit in st_units(doc) {
+            let place = if unit.kind == "dfb" { "DFB" } else { "Section" };
+            for d in unit.lint().diagnostics {
+                diags.push(ValidationDiagnostic {
+                    code: d.code,
+                    severity: d.severity,
+                    category: "st_lint".into(),
+                    location: format!("{place}:{}:{}", unit.container, d.line),
+                    message: d.message,
+                    hint: d.hint,
+                });
             }
         }
     }
@@ -714,59 +624,6 @@ pub fn validate_project(doc: &ProjectDoc, opts: ValidateOptions) -> ValidationRe
         warnings,
         infos,
         diagnostics: diags,
-    }
-}
-
-fn collect_sfc_steps(body: &SectionBody, scope: &mut HashSet<String>) {
-    for step in &body.sfc_steps {
-        scope.insert(step.to_ascii_uppercase());
-    }
-    for part in &body.sfc_parts {
-        collect_sfc_steps(&part.body, scope);
-    }
-}
-
-fn lint_sfc_parts_st(
-    parts: &[SfcPart],
-    parent_prefix: &str,
-    scope: Option<&HashSet<String>>,
-    constants: Option<&HashSet<String>>,
-    diags: &mut Vec<ValidationDiagnostic>,
-) {
-    for part in parts {
-        let prefix = format!("{parent_prefix}/{}[{}]", part.kind, part.name);
-        if part.language == "ST"
-            && let Some(code) = part.source.as_deref().or(part.body.text.as_deref())
-        {
-            // SFC ST transitions assign their result to the transition's own name (`Tr_1 := ...;`).
-            let owned_scope;
-            let effective_scope = if part.kind == "transition" && !part.name.is_empty() {
-                if let Some(base) = scope {
-                    let mut extended = base.clone();
-                    extended.insert(part.name.to_ascii_uppercase());
-                    owned_scope = extended;
-                    Some(&owned_scope)
-                } else {
-                    None
-                }
-            } else {
-                scope
-            };
-            let lint = lint_st(code, effective_scope, constants);
-            for d in lint.diagnostics {
-                diags.push(ValidationDiagnostic {
-                    code: d.code,
-                    severity: d.severity,
-                    category: "st_lint".into(),
-                    location: format!("{prefix}:{}", d.line),
-                    message: d.message,
-                    hint: d.hint,
-                });
-            }
-        }
-        if !part.body.sfc_parts.is_empty() {
-            lint_sfc_parts_st(&part.body.sfc_parts, &prefix, scope, constants, diags);
-        }
     }
 }
 

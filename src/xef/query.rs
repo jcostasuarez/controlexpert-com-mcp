@@ -6,13 +6,14 @@ use crate::{
     server_params::{XefCrossRefParams, XefSectionsParams, XefVariablesParams},
     suggest::{format_suggestions, suggest_similar},
     tools::PageMeta,
-    xef::{ProjectDoc, st_lint::lint_st, validate::ValidationReport},
+    xef::{
+        ProjectDoc,
+        st_scope::{StScope, st_units},
+        validate::ValidationReport,
+    },
 };
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 
 pub fn query_variables(
     doc: &ProjectDoc,
@@ -321,36 +322,9 @@ pub fn lint_project_st(
     offset: usize,
     limit: usize,
 ) -> Result<Value> {
-    let (scope_opt, consts_opt) = if let Some(d) = doc {
-        if d.variables.is_empty() {
-            (None, None)
-        } else {
-            let mut scope: HashSet<String> = d
-                .variables
-                .iter()
-                .map(|v| v.name.to_ascii_uppercase())
-                .collect();
-            for dfb in &d.dfbs {
-                scope.insert(dfb.name.to_ascii_uppercase());
-            }
-            for s in &d.sections {
-                scope.insert(s.name.to_ascii_uppercase());
-            }
-            let consts: HashSet<String> = d
-                .variables
-                .iter()
-                .filter(|v| v.is_constant())
-                .map(|v| v.name.to_ascii_uppercase())
-                .collect();
-            (Some(scope), Some(consts))
-        }
-    } else {
-        (None, None)
-    };
-
     if let Some(snippet) = code {
-        let res = lint_st(snippet, scope_opt.as_ref(), consts_opt.as_ref());
-        return Ok(json!({ "mode": "snippet", "result": res }));
+        let scope = doc.map(StScope::of_sections).unwrap_or_default();
+        return Ok(json!({ "mode": "snippet", "result": scope.lint(snippet) }));
     }
 
     let Some(d) = doc else {
@@ -364,84 +338,26 @@ pub fn lint_project_st(
     let mut total_warnings = 0usize;
     let mut reports = Vec::new();
 
-    for sec in &d.sections {
-        if sec.language != "ST" {
-            continue;
-        }
+    for unit in st_units(d) {
         if let Some(want) = section
-            && !sec.name.eq_ignore_ascii_case(want)
+            && !(unit.kind == "section" && unit.owner.eq_ignore_ascii_case(want))
         {
             continue;
         }
-        if let Some(text) = &sec.body.text {
-            checked += 1;
-            let r = lint_st(text, scope_opt.as_ref(), consts_opt.as_ref());
-            total_errors += r.errors;
-            total_warnings += r.warnings;
-            if include_clean || !r.diagnostics.is_empty() {
-                reports.push(json!({
-                    "container": sec.name,
-                    "kind": "section",
-                    "task": sec.task,
-                    "result": r
-                }));
+        checked += 1;
+        let r = unit.lint();
+        total_errors += r.errors;
+        total_warnings += r.warnings;
+        if include_clean || !r.diagnostics.is_empty() {
+            let mut report = json!({
+                "container": unit.container,
+                "kind": unit.kind,
+                "result": r
+            });
+            if unit.kind == "section" {
+                report["task"] = json!(unit.task);
             }
-        }
-    }
-
-    if section.is_none() {
-        let global_consts: HashSet<String> = d
-            .variables
-            .iter()
-            .filter(|v| v.is_constant())
-            .map(|v| v.name.to_ascii_uppercase())
-            .collect();
-        for dfb in &d.dfbs {
-            let mut local_scope: HashSet<String> = d
-                .dfbs
-                .iter()
-                .map(|other| other.name.to_ascii_uppercase())
-                .collect();
-            local_scope.insert(dfb.name.to_ascii_uppercase());
-            let mut local_consts = HashSet::new();
-            for v in dfb
-                .inputs
-                .iter()
-                .chain(&dfb.inouts)
-                .chain(&dfb.outputs)
-                .chain(&dfb.public_vars)
-                .chain(&dfb.private_vars)
-                .chain(&dfb.external_vars)
-            {
-                let upper = v.name.to_ascii_uppercase();
-                local_scope.insert(upper.clone());
-                if v.is_constant() {
-                    local_consts.insert(upper);
-                }
-            }
-            for ext in &dfb.external_vars {
-                let upper = ext.name.to_ascii_uppercase();
-                if global_consts.contains(&upper) {
-                    local_consts.insert(upper);
-                }
-            }
-            for sub in &dfb.sections {
-                if sub.language == "ST"
-                    && let Some(text) = &sub.source
-                {
-                    checked += 1;
-                    let r = lint_st(text, Some(&local_scope), Some(&local_consts));
-                    total_errors += r.errors;
-                    total_warnings += r.warnings;
-                    if include_clean || !r.diagnostics.is_empty() {
-                        reports.push(json!({
-                            "container": format!("{}.{}", dfb.name, sub.name),
-                            "kind": "dfb",
-                            "result": r
-                        }));
-                    }
-                }
-            }
+            reports.push(report);
         }
     }
 

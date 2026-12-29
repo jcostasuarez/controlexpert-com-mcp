@@ -5,6 +5,7 @@ use super::references::{Place, Syntax, Use, uses_in_body, uses_in_project};
 use super::st_lint::{
     extract_il_uses, extract_st_uses, is_builtin_func, is_valid_iec_identifier, length_note,
 };
+use super::st_scope::collect_sfc_steps;
 use crate::suggest::suggest_similar;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -250,15 +251,6 @@ pub fn build_cross_references(doc: &ProjectDoc) -> CrossRefReport {
         references,
         unused,
         broken,
-    }
-}
-
-fn collect_sfc_steps(body: &SectionBody, out: &mut HashSet<String>) {
-    for step in &body.sfc_steps {
-        out.insert(step.to_ascii_uppercase());
-    }
-    for part in &body.sfc_parts {
-        collect_sfc_steps(&part.body, out);
     }
 }
 
