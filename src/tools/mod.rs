@@ -133,7 +133,7 @@ where
     T: Send + 'static,
 {
     if ctx.ct.is_cancelled() {
-        return Err(Error::from_code(
+        return Err(Error::new(
             ErrorCode::Cancelled,
             "Operation cancelled by MCP client",
         ));
@@ -141,13 +141,13 @@ where
     let permit = tokio::select! {
         biased;
         _ = ctx.ct.cancelled() => {
-            return Err(Error::from_code(
+            return Err(Error::new(
                 ErrorCode::Cancelled,
                 "Operation cancelled by MCP client",
             ));
         }
         acquired = sem.clone().acquire_owned() => {
-            acquired.map_err(|_| Error::from_code(ErrorCode::InternalError, "Blocking worker semaphore closed"))?
+            acquired.map_err(|_| Error::new(ErrorCode::InternalError, "Blocking worker semaphore closed"))?
         }
     };
     let progress_token = ctx.meta.get_progress_token();
@@ -172,14 +172,14 @@ where
         _ = ctx.ct.cancelled() => {
             cancel_flag.store(true, Ordering::Release);
             handle.abort();
-            return Err(Error::from_code(
+            return Err(Error::new(
                 ErrorCode::Cancelled,
                 "Operation cancelled by MCP client",
             ));
         }
         joined = &mut handle => match joined {
             Ok(res) => res,
-            Err(e) => Err(Error::from_code(
+            Err(e) => Err(Error::new(
                 ErrorCode::InternalError,
                 format!("{label} task failed: {e}"),
             )),
@@ -207,7 +207,7 @@ where
     Fut: std::future::Future<Output = CeResult<T>>,
 {
     if ctx.ct.is_cancelled() {
-        return Err(Error::from_code(
+        return Err(Error::new(
             ErrorCode::Cancelled,
             "Operation cancelled by MCP client",
         ));
@@ -226,7 +226,7 @@ where
     let outcome = tokio::select! {
         biased;
         _ = ctx.ct.cancelled() => {
-            return Err(Error::from_code(
+            return Err(Error::new(
                 ErrorCode::Cancelled,
                 "Operation cancelled by MCP client",
             ));
@@ -606,7 +606,7 @@ pub(crate) fn parse_limit(limit: Option<usize>, default: usize, max: usize) -> C
 
 pub(crate) fn check_cancelled(cancel: &AtomicBool) -> CeResult<()> {
     if cancel.load(Ordering::Acquire) {
-        Err(Error::from_code(
+        Err(Error::new(
             ErrorCode::Cancelled,
             "Operation cancelled by MCP client",
         ))

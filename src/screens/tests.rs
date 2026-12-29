@@ -363,7 +363,10 @@ async fn replace_deletes_partial_remnant_before_restoring_backup_and_releases_ha
                 IMPORT => {
                     let file = arguments["FileNameToImport"].as_str().unwrap();
                     if file.ends_with("incoming.XFM") {
-                        Err(Error::new("com_error", "Simulated mid-import failure"))
+                        Err(Error::new(
+                            ErrorCode::ComError,
+                            "Simulated mid-import failure",
+                        ))
                     } else {
                         Ok(json!({"return": null, "outputs": {}}))
                     }
@@ -483,7 +486,7 @@ async fn replace_wraps_post_import_errors_and_uses_unique_temp_verify_file() {
             SECTIONS => Ok(json!({"return": null, "outputs": {}})),
             OBJECTS => Ok(json!({"return": [], "outputs": {}})),
             DELETE | IMPORT => Ok(json!({"return": null, "outputs": {}})),
-            SAVE => Err(Error::new("com_error", "Disk full during Save")),
+            SAVE => Err(Error::new(ErrorCode::ComError, "Disk full during Save")),
             other => panic!("unexpected COM call: {other}"),
         },
         Action::Release { handle } => Ok(json!({"released": handle})),

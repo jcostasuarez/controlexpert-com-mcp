@@ -843,7 +843,7 @@ pub fn write_file_checked(
     cancel: Option<&AtomicBool>,
 ) -> CeResult<()> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err(Error::from_code(
+        return Err(Error::new(
             ErrorCode::Cancelled,
             "Operation cancelled by MCP client before writing file",
         ));
@@ -861,7 +861,7 @@ pub fn write_file_checked(
                         path.display()
                     ))
                 } else {
-                    Error::from_code(
+                    Error::new(
                         ErrorCode::FileError,
                         format!("Could not create {}: {e}", path.display()),
                     )
@@ -869,7 +869,7 @@ pub fn write_file_checked(
             })?;
         f.write_all(bytes).map_err(|e| {
             let _ = std::fs::remove_file(path);
-            Error::from_code(
+            Error::new(
                 ErrorCode::FileError,
                 format!("Could not write {}: {e}", path.display()),
             )
@@ -915,7 +915,7 @@ pub fn write_file_checked(
     })();
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::from_code(
+        return Err(Error::new(
             ErrorCode::FileError,
             format!("Could not stage temporary file for {}: {e}", path.display()),
         ));
@@ -923,7 +923,7 @@ pub fn write_file_checked(
 
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::from_code(
+        return Err(Error::new(
             ErrorCode::Cancelled,
             "Operation cancelled by MCP client before committing write",
         ));
@@ -931,7 +931,7 @@ pub fn write_file_checked(
 
     if let Err(e) = replace_file_atomic(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::from_code(
+        return Err(Error::new(
             ErrorCode::FileError,
             format!("Could not commit write to {}: {e}", path.display()),
         ));

@@ -5,7 +5,7 @@
 //! the import only accepts modules whose export holds nothing but screens.
 use crate::{
     com_scope::ComScope,
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
     server::Server,
     xef::{
         parse::decode_xml_bytes,
@@ -95,12 +95,16 @@ pub struct Xfm {
 impl Xfm {
     pub fn parse(text: &str) -> Result<Self> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let doc = roxmltree::Document::parse(text)
-            .map_err(|e| Error::new("invalid_xfm", format!("The file is not valid XML: {e}")))?;
+        let doc = roxmltree::Document::parse(text).map_err(|e| {
+            Error::new(
+                ErrorCode::InvalidXfm,
+                format!("The file is not valid XML: {e}"),
+            )
+        })?;
         let root = doc.root_element();
         if root.tag_name().name() != "FMExchangeFile" {
             return Err(Error::new(
-                "invalid_xfm",
+                ErrorCode::InvalidXfm,
                 format!(
                     "Expected an FMExchangeFile (.XFM) root, found {}",
                     root.tag_name().name()
@@ -122,11 +126,12 @@ impl Xfm {
     pub fn read(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|e| {
             Error::new(
-                "file_error",
+                ErrorCode::FileError,
                 format!("Could not read {}: {e}", path.display()),
             )
         })?;
-        let text = decode_xml_bytes(&bytes).map_err(|e| Error::new("invalid_xfm", e.message))?;
+        let text =
+            decode_xml_bytes(&bytes).map_err(|e| Error::new(ErrorCode::InvalidXfm, e.message))?;
         Self::parse(&text)
     }
     fn logic_conf(&mut self, node: roxmltree::Node) {
@@ -180,7 +185,7 @@ impl Xfm {
 /// The file must describe exactly the named top-level module and nothing but
 /// its screens: anything else would be lost or misplaced by delete + import.
 pub fn check_screens_only<'a>(xfm: &'a Xfm, module: &str) -> Result<&'a Module> {
-    let refuse = |message: String| Err(Error::new("not_screens_only", message));
+    let refuse = |message: String| Err(Error::new(ErrorCode::NotScreensOnly, message));
     if !xfm.foreign.is_empty() {
         return refuse(format!(
             "The XFM holds content other than operator screens: {}",
@@ -350,7 +355,7 @@ fn temp_xfm_path(module: &str, suffix: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join("controlexpert-com-mcp");
     std::fs::create_dir_all(&dir).map_err(|e| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not create {}: {e}", dir.display()),
         )
     })?;
@@ -508,7 +513,7 @@ async fn replace(
     let current = Xfm::read(backup)?;
     let guard = |message: String| {
         Error::new(
-            "not_screens_only",
+            ErrorCode::NotScreensOnly,
             format!("{message}. Module {} was left untouched.", p.module),
         )
     };
@@ -570,7 +575,7 @@ async fn replace(
             scope.call(&modules, IMPORT, &import_args(backup)).await
         } else {
             Err(Error::new(
-                "restore_skipped",
+                ErrorCode::RestoreSkipped,
                 "Skipped backup restore because a partial remnant of the failed import could not be deleted.",
             ))
         };
@@ -596,7 +601,7 @@ async fn replace(
     {
         return Err(post_import_error(
             Error::new(
-                "file_error",
+                ErrorCode::FileError,
                 "Temporary verification path collided with file_path or backup_path",
             ),
             "prepare_verify_path",

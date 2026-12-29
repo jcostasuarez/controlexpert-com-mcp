@@ -1,6 +1,6 @@
 //! Official Control Expert XSD schema validator using the `.xsd` files shipped in `<install_dir>\SrcXmlSchema\`.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -92,14 +92,14 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         rest = rest.trim_start();
         if rest.is_empty() {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 "XML parse error: unexpected end of document before root element",
             ));
         }
         if let Some(after) = rest.strip_prefix("<!--") {
             let Some(end) = after.find("-->") else {
                 return Err(Error::new(
-                    "invalid_xef",
+                    ErrorCode::InvalidXef,
                     "XML parse error: unterminated XML comment before root element",
                 ));
             };
@@ -109,7 +109,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         if let Some(after) = rest.strip_prefix("<?") {
             let Some(end) = after.find("?>") else {
                 return Err(Error::new(
-                    "invalid_xef",
+                    ErrorCode::InvalidXef,
                     "XML parse error: unterminated processing instruction before root element",
                 ));
             };
@@ -123,7 +123,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         }
         let Some(after_lt) = rest.strip_prefix('<') else {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 "XML parse error: expected `<` at start of root element",
             ));
         };
@@ -133,7 +133,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
             || after_lt.starts_with('?')
         {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 "XML parse error: unexpected markup before root element",
             ));
         }
@@ -144,7 +144,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         let raw_name = &after_lt[..name_end];
         if raw_name.is_empty() {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 "XML parse error: empty root element tag name",
             ));
         }
@@ -156,7 +156,7 @@ pub fn extract_root_tag(xml: &str) -> Result<String> {
         let valid_rest = chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
         if !valid_start || !valid_rest {
             return Err(Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 format!("XML parse error: invalid root element tag `{raw_name}`"),
             ));
         }
@@ -182,7 +182,7 @@ fn skip_doctype(s: &str) -> Result<&str> {
         if bracket_depth > 0 && bytes[i..].starts_with(b"<!--") {
             let Some(rel) = s[i + 4..].find("-->") else {
                 return Err(Error::new(
-                    "invalid_xef",
+                    ErrorCode::InvalidXef,
                     "XML parse error: unterminated comment inside DOCTYPE",
                 ));
             };
@@ -200,7 +200,7 @@ fn skip_doctype(s: &str) -> Result<&str> {
     }
 
     Err(Error::new(
-        "invalid_xef",
+        ErrorCode::InvalidXef,
         "XML parse error: unterminated DOCTYPE declaration",
     ))
 }
@@ -358,13 +358,13 @@ fn parse_ps_validation_output(stdout: &str) -> Result<Vec<XsdIssue>> {
     let trimmed = stdout.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(Error::new(
-            "xsd_validation_failed",
+            ErrorCode::XsdValidationFailed,
             "PowerShell XSD validator produced empty output",
         ));
     }
     let parsed: PsValidationOutput = serde_json::from_str(trimmed).map_err(|e| {
         Error::new(
-            "xsd_validation_failed",
+            ErrorCode::XsdValidationFailed,
             format!("Failed to parse PowerShell XSD validator JSON output: {e}"),
         )
     })?;
@@ -427,7 +427,7 @@ fn run_command_with_timeout(
         .spawn()
         .map_err(|e| {
             Error::new(
-                "xsd_validation_failed",
+                ErrorCode::XsdValidationFailed,
                 format!("Failed to launch PowerShell for XSD validation: {e}"),
             )
         })?;
@@ -461,7 +461,7 @@ fn run_command_with_timeout(
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
                     return Err(Error::new(
-                        "xsd_timeout",
+                        ErrorCode::XsdTimeout,
                         format!(
                             "PowerShell XSD validation timed out after {}s (override via {XSD_TIMEOUT_ENV})",
                             timeout.as_secs()
@@ -476,7 +476,7 @@ fn run_command_with_timeout(
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
                 return Err(Error::new(
-                    "xsd_validation_failed",
+                    ErrorCode::XsdValidationFailed,
                     format!("Failed waiting for PowerShell XSD validator: {e}"),
                 ));
             }
@@ -507,7 +507,7 @@ fn validate_against_xsd_windows(
 
     let schema_name = schema_for_root_tag(&root_tag).ok_or_else(|| {
         Error::new(
-            "schema_not_found",
+            ErrorCode::SchemaNotFound,
             format!("No official Control Expert XSD schema mapping for root tag `<{root_tag}>`"),
         )
         .with_hint(
@@ -518,7 +518,7 @@ fn validate_against_xsd_windows(
     let schema_path = schema_dir.join(schema_name);
     if !schema_path.is_file() {
         return Err(Error::new(
-            "schema_not_found",
+            ErrorCode::SchemaNotFound,
             format!(
                 "Official XSD schema `{schema_name}` not found at {}",
                 schema_path.display()
@@ -542,7 +542,7 @@ fn validate_against_xsd_windows(
         let normalized = normalize_utf8_prolog(&loaded.xml);
         std::fs::write(&tmp_path, normalized.as_bytes()).map_err(|e| {
             Error::new(
-                "file_error",
+                ErrorCode::FileError,
                 format!(
                     "Failed to write temporary extracted XML to {}: {e}",
                     tmp_path.display()
@@ -575,7 +575,7 @@ fn validate_against_xsd_windows(
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         return Err(Error::new(
-            "xsd_validation_failed",
+            ErrorCode::XsdValidationFailed,
             format!("PowerShell XSD validation failed: {detail}"),
         ));
     }

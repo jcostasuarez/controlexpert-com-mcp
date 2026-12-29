@@ -2,7 +2,7 @@
 
 use super::edit::{xml_escape_attr, xml_escape_text};
 use super::model::ScreenDef;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -48,14 +48,14 @@ pub struct ScreenRenderResult {
 pub fn validate_canvas_bounds(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 {
         return Err(Error::new(
-            "render_error",
+            ErrorCode::RenderError,
             format!("Canvas dimensions must be non-zero (got {width}x{height})"),
         ));
     }
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     if width > MAX_CANVAS_SIDE || height > MAX_CANVAS_SIDE || pixels > MAX_CANVAS_PIXELS {
         return Err(Error::new(
-            "render_error",
+            ErrorCode::RenderError,
             format!(
                 "Canvas size {width}x{height} ({pixels} pixels) exceeds maximum allowed bounds ({MAX_CANVAS_SIDE}px per side, {MAX_CANVAS_PIXELS} total pixels)"
             ),

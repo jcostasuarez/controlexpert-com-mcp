@@ -210,7 +210,7 @@ impl Server {
     fn ce_enum_describe(&self, Parameters(p): Parameters<Id>) -> CallToolResult {
         self.result(self.catalog.enums.get(&p.id).cloned().ok_or_else(|| {
             let sug = format_suggestions(&p.id, self.catalog.enums.keys());
-            Error::from_code(
+            Error::new(
                 ErrorCode::EnumNotFound,
                 format!("Unknown enumeration: {}{sug}", p.id),
             )

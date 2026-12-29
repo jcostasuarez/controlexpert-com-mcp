@@ -347,6 +347,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{Config, ToolProfile},
+        error::ErrorCode,
         runtime::{Action, Runtime},
     };
     use std::{
@@ -428,8 +429,11 @@ mod tests {
                     Ok(json!({"return": {"$object": "proj:1"}, "outputs": {}}))
                 }
                 PROJECT_NAME => Ok(json!({"return": "DemoPlant", "outputs": {}})),
-                PROJECT_COMMENT => Err(Error::new("com_error", "Comment property unavailable")),
-                PROJECT_DFBS => Err(Error::new("com_error", "DFB collection locked")),
+                PROJECT_COMMENT => Err(Error::new(
+                    ErrorCode::ComError,
+                    "Comment property unavailable",
+                )),
+                PROJECT_DFBS => Err(Error::new(ErrorCode::ComError, "DFB collection locked")),
                 _ => Ok(json!({"return": null, "outputs": {}})),
             },
             Action::Release { handle } => Ok(json!({"released": handle})),

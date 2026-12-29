@@ -182,7 +182,7 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
+    use crate::error::{Error, ErrorCode};
     use std::time::Duration;
 
     #[test]
@@ -191,7 +191,7 @@ mod tests {
         let error = trace
             .run_phase("executing", || {
                 trace.run_phase("application_open", || {
-                    let mut error = Error::new("fixture", "open failed");
+                    let mut error = Error::new(ErrorCode::ComError, "open failed");
                     error.details = Some(json!({"exception_scode":"0x12345678"}));
                     Err::<(), _>(error)
                 })

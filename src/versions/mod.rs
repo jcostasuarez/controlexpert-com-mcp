@@ -1,5 +1,5 @@
 //! Add future versions here, without changing MCP or the COM transport.
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::sync::OnceLock;
@@ -154,7 +154,7 @@ impl Profile {
             .find(|profile| profile.version == version)
             .ok_or_else(|| {
                 Error::new(
-                    "unsupported_version",
+                    ErrorCode::UnsupportedVersion,
                     format!(
                         "Version {version} is not supported. Available versions: {}",
                         Self::supported_versions().join(", ")

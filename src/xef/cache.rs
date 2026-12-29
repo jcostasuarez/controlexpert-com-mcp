@@ -4,7 +4,7 @@
 
 use super::model::ProjectDoc;
 use super::parse::parse_file;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -273,13 +273,13 @@ impl XefCache {
 fn compute_file_stamp(path: &Path) -> Result<FileStamp> {
     let mut file = std::fs::File::open(path).map_err(|e| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not access {}: {e}", path.display()),
         )
     })?;
     let meta = file.metadata().map_err(|e| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not read metadata for {}: {e}", path.display()),
         )
     })?;
@@ -287,7 +287,7 @@ fn compute_file_stamp(path: &Path) -> Result<FileStamp> {
     let modified = meta.modified().ok();
     let content_fingerprint = fingerprint_file(&mut file, len).map_err(|e| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not fingerprint {}: {e}", path.display()),
         )
     })?;

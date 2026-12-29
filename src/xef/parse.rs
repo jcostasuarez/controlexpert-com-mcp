@@ -3,7 +3,7 @@
 use super::model::*;
 pub use super::screen::decode_screen_object_desc;
 use super::screen::screen_defs;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -37,13 +37,13 @@ fn format_byte_limit(limit: u64) -> String {
 pub fn load_xml_from_path_with_limit(path: &Path, limit: u64) -> Result<LoadedXml> {
     if !path.is_file() {
         return Err(Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("File does not exist: {}", path.display()),
         ));
     }
     let read_err = |e: std::io::Error| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not read {}: {e}", path.display()),
         )
     };
@@ -68,7 +68,7 @@ pub fn load_xml_from_path_with_limit(path: &Path, limit: u64) -> Result<LoadedXm
         .map_err(read_err)?;
     if bytes.len() as u64 > limit {
         return Err(Error::new(
-            "file_too_large",
+            ErrorCode::FileTooLarge,
             format!(
                 "{} exceeds the {} XML size limit",
                 path.display(),
@@ -94,7 +94,7 @@ pub fn validate_zef_entry_name(name: &str) -> Result<()> {
         || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic());
     if absolute || normalized.split('/').any(|c| c == "..") || normalized.contains('\0') {
         return Err(Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             format!("Unsafe entry path `{name}` inside .ZEF archive (absolute or `..` component)"),
         ));
     }
@@ -104,7 +104,7 @@ pub fn validate_zef_entry_name(name: &str) -> Result<()> {
 fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Result<LoadedXml> {
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| {
         Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             format!("Could not open .ZEF archive {}: {e}", path.display()),
         )
     })?;
@@ -115,7 +115,7 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).map_err(|e| {
             Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 format!("Corrupt .ZEF entry #{i} in {}: {e}", path.display()),
             )
         })?;
@@ -136,14 +136,14 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
 
     let Some((xml_index, xml_name)) = xml_entry else {
         return Err(Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             format!("No .xef entry found inside .ZEF archive {}", path.display()),
         ));
     };
 
     let too_large = || {
         Error::new(
-            "file_too_large",
+            ErrorCode::FileTooLarge,
             format!(
                 "{xml_name} inside {} exceeds the {} decompressed XML limit (possible zip bomb)",
                 path.display(),
@@ -153,7 +153,7 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
     };
     let entry = archive.by_index(xml_index).map_err(|e| {
         Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             format!("Could not read {xml_name} from {}: {e}", path.display()),
         )
     })?;
@@ -166,7 +166,7 @@ fn extract_from_zef<R: Read + Seek>(reader: R, path: &Path, limit: u64) -> Resul
         .read_to_end(&mut xml_bytes)
         .map_err(|e| {
             Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 format!("Failed reading {xml_name} from {}: {e}", path.display()),
             )
         })?;
@@ -204,7 +204,7 @@ fn decode_win1252(bytes: &[u8]) -> String {
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
     if !bytes.len().is_multiple_of(2) {
         return Err(Error::new(
-            "invalid_xef",
+            ErrorCode::InvalidXef,
             "Malformed UTF-16 XML: odd number of bytes",
         ));
     }
@@ -219,7 +219,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
         .collect::<std::result::Result<String, _>>()
         .map_err(|e| {
             Error::new(
-                "invalid_xef",
+                ErrorCode::InvalidXef,
                 format!("Malformed UTF-16 XML: invalid surrogate ({e})"),
             )
         })
@@ -228,9 +228,12 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
 /// Decodes UTF-8 (with optional BOM), UTF-16LE/BE (BOM or `<` sniffing), or Windows-1252 fallback.
 pub fn decode_xml_bytes(bytes: &[u8]) -> Result<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return std::str::from_utf8(rest)
-            .map(str::to_owned)
-            .map_err(|e| Error::new("invalid_xef", format!("Malformed UTF-8 XML after BOM: {e}")));
+        return std::str::from_utf8(rest).map(str::to_owned).map_err(|e| {
+            Error::new(
+                ErrorCode::InvalidXef,
+                format!("Malformed UTF-8 XML after BOM: {e}"),
+            )
+        });
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return decode_utf16(rest, true);
@@ -310,7 +313,7 @@ pub fn parse_file(path: &Path) -> Result<ProjectDoc> {
 pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
     let text = raw_xml.strip_prefix('\u{feff}').unwrap_or(raw_xml);
     let xml_doc = roxmltree::Document::parse(text)
-        .map_err(|e| Error::new("invalid_xef", format!("XML parse error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML parse error: {e}")))?;
     let root = xml_doc.root_element();
     let root_tag = root.tag_name().name().to_owned();
 

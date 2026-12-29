@@ -1,7 +1,7 @@
 use super::{Action, diagnostics::Trace};
 use crate::{
     catalog::{Catalog, Operation, Type},
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
     policy::{self, ExecutionPolicy, Restriction},
 };
 use ::windows::{
@@ -297,7 +297,7 @@ impl State {
     fn object(&self, handle: &str) -> Result<&Object> {
         self.objects.get(handle).ok_or_else(|| {
             Error::new(
-                "invalid_handle",
+                ErrorCode::InvalidHandle,
                 "Unknown or released object; handles are only valid in this MCP process",
             )
         })
@@ -305,7 +305,7 @@ impl State {
     fn store(&mut self, value: IUnknown, interface: Option<String>) -> Result<Value> {
         if self.objects.len() >= 10_000 {
             return Err(Error::new(
-                "object_limit",
+                ErrorCode::ObjectLimit,
                 "Object limit reached; release handles",
             ));
         }
@@ -339,7 +339,7 @@ impl State {
             return Ok(());
         }
         let mut error = Error::new(
-            "application_not_ready",
+            ErrorCode::ApplicationNotReady,
             "First open Control Expert with ce_session_start and keep the IApplication handle. An external window or process does not enable this MCP session.",
         );
         error.details = Some(json!({
@@ -416,7 +416,7 @@ impl State {
         let released = self.release_handles(&self.handles_since(0));
         self.plc_connections.clear();
         let mut error = Error::new(
-            "control_expert_disconnected",
+            ErrorCode::ControlExpertDisconnected,
             format!(
                 "Control Expert is no longer reachable ({}): the COM server crashed, was closed or restarted. All {released} COM handles of this session were released.",
                 cause.message
@@ -479,7 +479,7 @@ impl State {
             Action::Release { handle } => {
                 if !self.objects.contains_key(&handle) {
                     return Err(Error::new(
-                        "invalid_handle",
+                        ErrorCode::InvalidHandle,
                         "Object already released or unknown",
                     ));
                 }
@@ -505,7 +505,7 @@ impl State {
         let broker_ms = started.elapsed().as_millis();
         let handle = broker["$object"]
             .as_str()
-            .ok_or_else(|| Error::new("invalid_result", "Broker without handle"))?
+            .ok_or_else(|| Error::new(ErrorCode::InvalidResult, "Broker without handle"))?
             .to_owned();
         let (id, arguments, phase) = match file_path {
             Some(path) => (
@@ -525,7 +525,7 @@ impl State {
         let opening_ms = opening.elapsed().as_millis();
         if app["return"]["$object"].as_str().is_none() {
             return Err(Error::new(
-                "invalid_result",
+                ErrorCode::InvalidResult,
                 "The open finished without an application reference",
             ));
         }
@@ -702,7 +702,7 @@ impl State {
         let p = self.probe(false)?;
         if p["compatible"] != true {
             let mut err = Error::new(
-                "version_mismatch",
+                ErrorCode::VersionMismatch,
                 format!(
                     "Profile {} is incompatible with {} ({})",
                     self.catalog.profile.version, p["installed_version"], p["binary_source"]
@@ -724,7 +724,7 @@ impl State {
     fn create(&mut self, class_id: &str) -> Result<Value> {
         if self.com().is_direct_activation_blocked(class_id) {
             return Err(Error::new(
-                "operation_blocked",
+                ErrorCode::OperationBlocked,
                 "Start Control Expert through ce_session_start or the broker methods; activating the application directly does not guarantee a headless start.",
             ));
         }
@@ -794,7 +794,7 @@ impl State {
             }
             if !self.known_application(&self.object(handle)?.value)? {
                 return Err(Error::new(
-                    "application_not_ready",
+                    ErrorCode::ApplicationNotReady,
                     "The viewer requires an application of this client started headless.",
                 ));
             }
@@ -1129,7 +1129,9 @@ impl State {
                     .parameters
                     .iter()
                     .find(|p| p.name == com.target_connection_param)
-                    .ok_or_else(|| Error::new("invalid_catalog", "Missing target parameter"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::InvalidCatalog, "Missing target parameter")
+                    })?;
                 let simulator = self
                     .catalog
                     .symbolic_enum(&parameter.com_type, com.simulator_target_enum)?;
@@ -1371,7 +1373,10 @@ impl State {
                 let vt = if kind == "bytes" { VT_UI1 } else { VT_VARIANT };
                 let psa = unsafe { SafeArrayCreateVector(vt, 0, items.len() as u32) };
                 if psa.is_null() {
-                    return Err(Error::new("allocation_failed", "SafeArrayCreateVector"));
+                    return Err(Error::new(
+                        ErrorCode::AllocationFailed,
+                        "SafeArrayCreateVector",
+                    ));
                 }
                 let mut result = VARIANT::default();
                 unsafe {
@@ -1404,7 +1409,10 @@ impl State {
     }
     fn output(&mut self, v: &VARIANT, expected: Option<&Type>, depth: usize) -> Result<Value> {
         if depth > 16 {
-            return Err(Error::new("result_too_deep", "COM result exceeds depth 16"));
+            return Err(Error::new(
+                ErrorCode::ResultTooDeep,
+                "COM result exceeds depth 16",
+            ));
         }
         if v.vt().0 & VT_BYREF.0 != 0 {
             let mut copied = VARIANT::default();
@@ -1472,7 +1480,7 @@ impl State {
         let version = BSTR::try_from(&version)?.to_string();
         if !self.catalog.profile.accepts_runtime_version(&version) {
             return Err(Error::new(
-                "version_mismatch",
+                ErrorCode::VersionMismatch,
                 format!(
                     "The session returned Control Expert {version}; {} is required",
                     self.catalog.profile.version
@@ -1505,7 +1513,7 @@ impl State {
         let visible = self.application_property(obj, self.com().app_is_visible_get_op)?;
         if visible.vt() != VT_I4 || i32::try_from(&visible)? != 0 {
             return Err(Error::new(
-                "headless_required",
+                ErrorCode::HeadlessRequired,
                 "Control Expert returned a visible application or could not confirm IsVisible=0. That session is not adopted; start a headless application and use ce_viewer_open to observe it read-only.",
             ));
         }
@@ -1556,7 +1564,7 @@ impl State {
         }
         if total > 1_000_000 {
             return Err(Error::new(
-                "result_too_large",
+                ErrorCode::ResultTooLarge,
                 "SAFEARRAY exceeds 1,000,000 elements",
             ));
         }
@@ -1651,7 +1659,7 @@ fn parse_guid(value: &str) -> Result<GUID> {
 fn first_parameter(op: &Operation) -> Result<&crate::catalog::Parameter> {
     op.parameters.first().ok_or_else(|| {
         Error::new(
-            "invalid_catalog",
+            ErrorCode::InvalidCatalog,
             format!("{} has no parameters in the catalog", op.id),
         )
     })
@@ -1664,7 +1672,7 @@ fn query_dispatch(obj: &IUnknown, iid: &str) -> Result<IDispatch> {
     }
     if raw.is_null() {
         return Err(Error::new(
-            "null_interface",
+            ErrorCode::NullInterface,
             "QueryInterface returned a null pointer",
         ));
     }
@@ -1772,7 +1780,7 @@ fn by_ref(slot: &mut VARIANT, t: &Type) -> Result<VARIANT> {
 fn read_binary_version_required(path: &Path) -> Result<crate::versions::discovery::BinaryVersion> {
     crate::versions::discovery::read_binary_version(path).ok_or_else(|| {
         Error::new(
-            "installation_not_found",
+            ErrorCode::InstallationNotFound,
             format!("Could not read the version of {}", path.display()),
         )
     })

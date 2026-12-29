@@ -306,7 +306,7 @@ pub fn read_section(doc: &ProjectDoc, name: &str) -> Result<Value> {
         .ok_or_else(|| {
             let names: Vec<&str> = doc.sections.iter().map(|s| s.name.as_str()).collect();
             let sug = format_suggestions(name, names);
-            Error::from_code(
+            Error::new(
                 ErrorCode::SectionNotFound,
                 format!("Section `{name}` not found{sug}"),
             )

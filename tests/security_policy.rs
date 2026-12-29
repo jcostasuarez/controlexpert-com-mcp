@@ -4,7 +4,7 @@ use controlexpert_com_mcp::{
         Config, ENV_ALLOW_ROOTS, ENV_PROTECT, ENV_READ_ONLY, NormalizedPath, PathPolicy,
         ToolProfile, USAGE, is_path_like_param, write_file_checked, write_path_parameters,
     },
-    error::{Error, ErrorCode, default_hint},
+    error::{Error, ErrorCode},
     project_ops::{self, ProjectExportXefParams, ProjectSaveParams},
     server::{READ_ONLY_HIDDEN_TOOLS, Server},
     server_params::{XefSectionsParams, XefVariablesParams},
@@ -711,10 +711,10 @@ fn xef_query_and_typed_error_hints_work_without_mcp() {
     assert_eq!(secs["total"], 1);
 
     let err = query::read_section(&doc, "DoesNotExist").unwrap_err();
-    assert_eq!(err.code, ErrorCode::SectionNotFound.as_str());
-    assert_eq!(err.hint.as_deref(), default_hint("section_not_found"));
+    assert_eq!(err.code, ErrorCode::SectionNotFound);
+    assert_eq!(err.hint.as_deref(), Some(ErrorCode::SectionNotFound.hint()));
 
-    // Verify all required error codes have hints.
+    // Codes that clients rely on keep their text.
     for code in [
         "file_error",
         "section_not_found",
@@ -726,7 +726,8 @@ fn xef_query_and_typed_error_hints_work_without_mcp() {
         "read_only_mode",
         "overwrite_refused",
     ] {
-        let e = Error::new(code, "test");
+        let known = ErrorCode::ALL.iter().find(|c| c.as_str() == code);
+        let e = Error::new(*known.unwrap_or_else(|| panic!("{code} is gone")), "test");
         assert!(e.hint.is_some(), "expected hint for {code}");
         let serialized: Value = serde_json::to_value(&e).unwrap();
         assert_eq!(serialized["code"], code);

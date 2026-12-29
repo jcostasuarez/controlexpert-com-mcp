@@ -81,7 +81,7 @@ impl Server {
                 let (doc, _, _) = load_xef_from_cache(&cache, &p.path)?;
                 check_cancelled(&cancel)?;
                 if doc.screens.is_empty() {
-                    return Err(Error::from_code(
+                    return Err(Error::new(
                         ErrorCode::ScreenNotFound,
                         "No <IOScreen> operator screens found in this file",
                     ));
@@ -95,7 +95,7 @@ impl Server {
                             let names: Vec<&str> =
                                 doc.screens.iter().map(|s| s.name.as_str()).collect();
                             let sug = format_suggestions(name, names);
-                            Error::from_code(
+                            Error::new(
                                 ErrorCode::ScreenNotFound,
                                 format!("Operator screen `{name}` not found{sug}"),
                             )

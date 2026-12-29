@@ -11,6 +11,8 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 - **Names over 32 characters** are rejected in edits and reported as `CE1001`/`CE1002`.
 - **Shortened answers keep their counters (`src/tools/mod.rs`)**: when an answer exceeds the size limit only lists are cut, at any depth, and `truncated_lists` says how many items each kept and had.
 - **Operator screens written by Control Expert are placed (`parse.rs`, `render.rs`)**: `(top,left,bottom,right)` descriptions are read, and the result tells how many objects could not be drawn. Colours and animations are still not reproduced.
+- **`ce_xef_st_lint` and `ce_xef_validate` give the same verdict (`src/xef/st_scope.rs`)**: the first reported SFC steps as undeclared variables and skipped the code of SFC actions and transitions.
+- **Every error code is documented (`src/error.rs`)**: 21 codes were in use without appearing in `ce://guide/codes` or giving a hint. An error can now only be built from the documented list.
 - **`ce://guide/codes` matches the validator**: both use one table (`DIAGNOSTIC_CODES`).
 - **Project ownership in the simulator check (`src/runtime/windows.rs`)**: a project is traced to the application it came from, so a verified simulator transfer no longer depends on how the reference was obtained.
 

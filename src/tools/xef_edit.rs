@@ -32,7 +32,7 @@ fn read_csv_bounded(raw_path: &str) -> CeResult<String> {
         )));
     }
     let f = std::fs::File::open(&path).map_err(|e| {
-        Error::from_code(
+        Error::new(
             ErrorCode::FileError,
             format!("Could not read CSV {raw_path}: {e}"),
         )
@@ -41,7 +41,7 @@ fn read_csv_bounded(raw_path: &str) -> CeResult<String> {
     f.take(MAX_CSV_READ_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| {
-            Error::from_code(
+            Error::new(
                 ErrorCode::FileError,
                 format!("Could not read CSV {raw_path}: {e}"),
             )
@@ -52,7 +52,7 @@ fn read_csv_bounded(raw_path: &str) -> CeResult<String> {
         )));
     }
     String::from_utf8(buf).map_err(|e| {
-        Error::from_code(
+        Error::new(
             ErrorCode::FileError,
             format!("CSV file {raw_path} is not valid UTF-8: {e}"),
         )

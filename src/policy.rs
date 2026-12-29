@@ -1,6 +1,6 @@
 use crate::{
     catalog::Operation,
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
 };
 use serde_json::{Value, json};
 
@@ -113,7 +113,7 @@ impl ExecutionPolicy {
             )),
             Restriction::ProcessTermination => {
                 let mut error = Error::new(
-                    "operation_blocked",
+                    ErrorCode::OperationBlocked,
                     "Terminating Control Expert processes is not allowed through this server.",
                 );
                 error.details = Some(json!({"api_id": op.id, "reason": "process_termination"}));
@@ -153,7 +153,7 @@ impl ExecutionPolicy {
             return Ok(());
         }
         let mut error = Error::new(
-            "operation_blocked",
+            ErrorCode::OperationBlocked,
             format!("The {kind} {id} belongs to the restricted category {category}."),
         );
         let mut details = json!({
@@ -312,7 +312,7 @@ pub fn is_ui_entry(op: &Operation) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn viewer_blocked(op: &Operation) -> Error {
     let mut error = Error::new(
-        "operation_blocked",
+        ErrorCode::OperationBlocked,
         "The agent session starts headless. Use ce_viewer_open to observe it; only DisplayStart in psrHmiReadOnly mode without command-line arguments is allowed.",
     );
     error.details = Some(
@@ -322,7 +322,7 @@ pub(crate) fn viewer_blocked(op: &Operation) -> Error {
 }
 
 pub(crate) fn blocked(op: &Operation, reason: &str, setting: &str, message: &str) -> Error {
-    let mut error = Error::new("operation_blocked", message);
+    let mut error = Error::new(ErrorCode::OperationBlocked, message);
     error.details = Some(json!({
         "api_id": op.id, "reason": reason, "unlock_environment": format!("{setting}=1"),
         "restart_required": true,

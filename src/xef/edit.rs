@@ -10,7 +10,7 @@ use super::st_lint::{is_valid_iec_identifier, length_note};
 use super::validate::{ValidateOptions, ValidationDiff, diff_validations, validate_project};
 use super::xref::build_cross_references;
 use crate::config::check_write_allowed;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::suggest::format_suggestions;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -393,7 +393,7 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                         .find(|r| r.variable.eq_ignore_ascii_case(&existing.name))
                     {
                         return Err(Error::new(
-                            "variable_in_use",
+                            ErrorCode::VariableInUse,
                             format!(
                                 "Refusing to delete `{}`: still referenced {} time(s). Pass force=true to override.",
                                 existing.name, r.total_uses
@@ -404,7 +404,7 @@ pub fn apply_variable_ops(xml: &str, ops: &[VariableEditOp]) -> Result<(String, 
                     let ties = reference_edits(&current, &existing.name, "")?;
                     if let Some((place, ..)) = ties.first() {
                         return Err(Error::new(
-                            "variable_in_use",
+                            ErrorCode::VariableInUse,
                             format!(
                                 "Refusing to delete `{}`: the project still names it ({place:?}). Pass force=true to override.",
                                 existing.name
@@ -598,7 +598,7 @@ pub fn apply_ddt_ops(xml: &str, ops: &[DdtEditOp]) -> Result<(String, Vec<String
                         .collect();
                     if !in_use.is_empty() {
                         return Err(Error::new(
-                            "type_in_use",
+                            ErrorCode::TypeInUse,
                             format!(
                                 "Refusing to delete DDT `{}`: used by {}. Pass force=true to override.",
                                 existing.name,
@@ -1004,7 +1004,7 @@ pub fn run_batch(
         let diff = diff_validations(&before, &after);
         if fail_on_validation_errors && diff.regression {
             let mut err = Error::new(
-                "validation_failed",
+                ErrorCode::ValidationFailed,
                 format!(
                     "Batch aborted (rolled back): introduced {} new error(s)",
                     diff.added.iter().filter(|d| d.severity == "error").count()
@@ -1353,7 +1353,7 @@ fn csv_field(s: &str) -> String {
 fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let werr = |e: std::io::Error| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not write temporary file {}: {e}", path.display()),
         )
     };
@@ -1448,7 +1448,7 @@ pub fn write_exchange_atomic(
     if let Err(e) = parse_file(&tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(Error::new(
-            "verification_failed",
+            ErrorCode::VerificationFailed,
             format!("Roundtrip verification failed; original file untouched: {e}"),
         ));
     }
@@ -1457,7 +1457,7 @@ pub fn write_exchange_atomic(
     if let Err(e) = replace_file(&tmp_path, dest_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!(
                 "Could not replace {} (original left untouched): {e}",
                 dest_path.display()
@@ -1476,11 +1476,11 @@ fn write_zef_file(
     zef_xml_entry: Option<&str>,
 ) -> Result<()> {
     let zerr = |what: &str, e: &dyn std::fmt::Display| {
-        Error::new("file_error", format!("ZEF {what} error: {e}"))
+        Error::new(ErrorCode::FileError, format!("ZEF {what} error: {e}"))
     };
     let file = std::fs::File::create(tmp_path).map_err(|e| {
         Error::new(
-            "file_error",
+            ErrorCode::FileError,
             format!("Could not create {}: {e}", tmp_path.display()),
         )
     })?;
@@ -1501,7 +1501,7 @@ fn write_zef_file(
         // Stream-copy every other entry (DTM/FDT binaries, ...) without decompressing it.
         let src = std::fs::File::open(source_path).map_err(|e| {
             Error::new(
-                "file_error",
+                ErrorCode::FileError,
                 format!(
                     "Could not re-open source archive {} to preserve extra entries: {e}",
                     source_path.display()
@@ -1510,7 +1510,7 @@ fn write_zef_file(
         })?;
         let mut archive = zip::ZipArchive::new(std::io::BufReader::new(src)).map_err(|e| {
             Error::new(
-                "file_error",
+                ErrorCode::FileError,
                 format!(
                     "Could not read source archive {} to preserve extra entries: {e}",
                     source_path.display()
@@ -1541,7 +1541,7 @@ fn write_zef_file(
 
 fn parse_doc(xml: &str) -> Result<roxmltree::Document<'_>> {
     roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))
 }
 
 /// Converts `\n` in an inserted snippet to `\r\n` when the target document uses CRLF line endings.
@@ -1983,7 +1983,7 @@ fn replace_section_source(
     new_source: &str,
 ) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let root = doc.root_element();
     for prog in root
         .children()
@@ -2021,7 +2021,7 @@ fn replace_section_source(
 
 fn remove_section_node(xml: &str, section_name: &str) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let root = doc.root_element();
     for prog in root.children().filter(|n| {
         n.is_element()
@@ -2047,7 +2047,7 @@ fn remove_section_node(xml: &str, section_name: &str) -> Result<String> {
 
 fn remove_task_section_desc(xml: &str, section_name: &str) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let ranges: Vec<Range<usize>> = doc
         .root_element()
         .descendants()
@@ -2427,7 +2427,7 @@ fn replace_root_child_by_attr(
     replacement: &str,
 ) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let root = doc.root_element();
     for child in root
         .children()
@@ -2459,7 +2459,7 @@ fn replace_dfb_section_source(
     new_source: &str,
 ) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let root = doc.root_element();
     for fb in root
         .children()
@@ -2557,7 +2557,7 @@ fn replace_screen_text(
     to: &str,
 ) -> Result<(String, usize)> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
 
     for screen in collect_matching_screens(doc.root_element(), target_screen) {
@@ -2616,7 +2616,7 @@ fn rebind_screen_variable(
     to: &str,
 ) -> Result<(String, usize)> {
     let doc = roxmltree::Document::parse(xml)
-        .map_err(|e| Error::new("invalid_xef", format!("XML error: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidXef, format!("XML error: {e}")))?;
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
 
     for screen in collect_matching_screens(doc.root_element(), target_screen) {

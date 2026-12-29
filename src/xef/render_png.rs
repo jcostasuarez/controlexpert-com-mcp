@@ -1,7 +1,7 @@
 //! Pure-Rust SVG to PNG rasterization using `resvg`.
 
 use super::render::{MAX_CANVAS_PIXELS, MAX_CANVAS_SIDE, validate_canvas_bounds};
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use std::sync::{Arc, OnceLock};
@@ -29,7 +29,7 @@ pub fn svg_to_png_bytes(svg: &str) -> Result<Vec<u8>> {
     };
 
     let tree = resvg::usvg::Tree::from_str(svg, &opts)
-        .map_err(|e| Error::new("render_error", format!("Failed to parse SVG: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::RenderError, format!("Failed to parse SVG: {e}")))?;
 
     let raw_size = tree.size();
     if !raw_size.width().is_finite()
@@ -40,7 +40,7 @@ pub fn svg_to_png_bytes(svg: &str) -> Result<Vec<u8>> {
         || raw_size.height() > MAX_CANVAS_SIDE as f32
     {
         return Err(Error::new(
-            "render_error",
+            ErrorCode::RenderError,
             format!(
                 "Canvas size {}x{} exceeds maximum allowed bounds ({MAX_CANVAS_SIDE}px per side, {MAX_CANVAS_PIXELS} total pixels)",
                 raw_size.width(),
@@ -55,7 +55,7 @@ pub fn svg_to_png_bytes(svg: &str) -> Result<Vec<u8>> {
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(size.width(), size.height()).ok_or_else(|| {
             Error::new(
-                "render_error",
+                ErrorCode::RenderError,
                 format!(
                     "Failed to allocate PNG pixmap for size {}x{}",
                     size.width(),
@@ -72,7 +72,7 @@ pub fn svg_to_png_bytes(svg: &str) -> Result<Vec<u8>> {
 
     pixmap
         .encode_png()
-        .map_err(|e| Error::new("render_error", format!("Failed to encode PNG: {e}")))
+        .map_err(|e| Error::new(ErrorCode::RenderError, format!("Failed to encode PNG: {e}")))
 }
 
 /// Rasterizes an SVG document and returns its PNG bytes as a standard base64 string.

@@ -2,7 +2,7 @@
 //! a multi-step operation and releases them in reverse acquisition order.
 
 use crate::{
-    error::{Error, Result},
+    error::{Error, ErrorCode, Result},
     runtime::Action,
     server::Server,
 };
@@ -102,10 +102,12 @@ impl<'a> ComScope<'a> {
         args: &[(&str, Value)],
     ) -> Result<String> {
         let val = self.call(handle, api_id, args).await?;
-        val["$object"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| Error::new("unexpected_result", format!("{api_id} returned no object")))
+        val["$object"].as_str().map(str::to_owned).ok_or_else(|| {
+            Error::new(
+                ErrorCode::UnexpectedResult,
+                format!("{api_id} returned no object"),
+            )
+        })
     }
 
     /// Resolves the `IProject` handle: uses a caller-supplied `project` handle
