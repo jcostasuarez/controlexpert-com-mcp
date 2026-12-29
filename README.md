@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](#build-and-run)
 [![Language](https://img.shields.io/badge/Rust-100%25%20native-DEA584)](#build-and-run)
-[![MCP](https://img.shields.io/badge/MCP-43%20tools%20%7C%2027%20offline%20%7C%2017%20compact-2ea44f)](#tools)
+[![MCP](https://img.shields.io/badge/MCP-44%20tools%20%7C%2027%20offline%20%7C%2018%20compact-2ea44f)](#tools)
 
 An offline-first and COM/UDE automation **Model Context Protocol (MCP)** server over `stdio` for **EcoStruxure Control Expert** (ships with the 15.1 COM/UDE catalog and `--ce-version auto` auto-detection; offline XML engine works across Unity Pro & Control Expert 14.x/15.x/16.x), written in pure Rust with **RMCP 3.17.1**.
 
@@ -34,7 +34,7 @@ cargo build --release
 
 | Option | Description |
 |---|---|
-| `--profile <full\|offline\|compact>` | Exposed MCP tool profile: `full` (**43**), `offline` (**27**, skips spawning COM STA), or `compact` (**17** essential tools) |
+| `--profile <full\|offline\|compact>` | Exposed MCP tool profile: `full` (**44**), `offline` (**27**, skips spawning COM STA), or `compact` (**17** essential tools) |
 | `--offline-only` | Alias for `--profile offline` (hides COM session tools) |
 | `--read-only` | Read-only mode (also `CE_MCP_READ_ONLY=1`): hides/blocks all mutating tools and file exports |
 | `--ce-version <auto\|15.1>` | Control Expert profile version (`=` form supported): `auto` (default — auto-detects the highest supported local install and falls back to offline mode if none match) or an explicit version such as `15.1` |
@@ -95,7 +95,7 @@ The six Windows folder variables (`CommonProgramFiles*`, `ProgramFiles*`) are re
 
 ## Tools
 
-> **43 tools** in `--profile full` · **27 tools** in `--profile offline` · **17 tools** in `--profile compact` · **3 MCP Resources** (`ce://guide/offline-xef`, `ce://guide/com-automation`, `ce://guide/screens-and-policy`) · **5 MCP Prompts** (`audit_plc_project`, `document_plc_project`, `review_io_and_addresses`, `analyze_section_logic`, `refactor_variable`).
+> **44 tools** in `--profile full` · **27 tools** in `--profile offline` · **18 tools** in `--profile compact` · **3 MCP Resources** (`ce://guide/offline-xef`, `ce://guide/com-automation`, `ce://guide/screens-and-policy`) · **5 MCP Prompts** (`audit_plc_project`, `document_plc_project`, `review_io_and_addresses`, `analyze_section_logic`, `refactor_variable`).
 
 Heavy offline operations (parsing, validation, XSD validation, diffing, doc export, batch transactions, and SVG/PNG rendering) execute on blocking worker threads (`tokio::task::spawn_blocking`) with cooperative request cancellation and MCP `notifications/progress` updates whenever the client supplies a `progressToken`, keeping the stdio transport responsive.
 
@@ -131,7 +131,8 @@ Heavy offline operations (parsing, validation, XSD validation, diffing, doc expo
 |---|---|
 | `ce_project_info` | One-call summary of the open COM project (name, file path, version, signature, build state, object counts). |
 | `ce_project_export_xef` | Exports the open `.STU` project to `.ZEF` or `.XEF` (M580: `.ZEF` only) and returns its offline executive overview immediately. |
-| `ce_project_analyze` | Runs `IProject.Analyze` (always allowed by policy) and reads build state. |
+| `ce_project_analyze` | Runs `IProject.Analyze` (always allowed by policy) and returns its errors and warnings and the build state. |
+| `ce_project_check` | Takes a `.ZEF`/`.XEF` through Control Expert and back in one call: validate, import, analyze, build, export and compare. |
 | `ce_project_save` | Saves the open project (`Save` or `SaveAs`) with `--protect` directory guard. |
 
 ### Catalog & Low-Level COM/UDE Tools (18 tools — 100% Backward Compatible)

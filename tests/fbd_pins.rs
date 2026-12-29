@@ -89,7 +89,7 @@ fn a_wire_to_an_unknown_pin_warns_that_the_section_is_lost() {
     let end = r#"parentObjectName="FBI_1" pinName="IN""#;
     let (code, message, _) = only(with(end, &end.replace("\"IN\"", "\"INX\"")));
     assert_eq!(code, "CE2020");
-    assert!(message.contains("will not import the section"), "{message}");
+    assert!(message.contains("will not be able to analyze"), "{message}");
     let start = r#"parentObjectName=".1" pinName="OUT""#;
     assert_eq!(only(with(start, &start.replace("OUT", "OUTX"))).0, "CE2020");
     // Control Expert resolves a wrong block name by its position.

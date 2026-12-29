@@ -47,6 +47,26 @@ impl<'a> ComScope<'a> {
         }
     }
 
+    /// Opens a headless Control Expert session of its own; releasing the scope closes it.
+    pub async fn start(&mut self) -> Result<String> {
+        let runtime = self.session.require_runtime()?;
+        let out = runtime
+            .execute(Action::SessionStart { file_path: None })
+            .await?;
+        // The application goes before the broker that created it.
+        self.track(&out["broker"]);
+        self.track(&out["application"]);
+        out["application"]["$object"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidResult,
+                    "The session started without an application",
+                )
+            })
+    }
+
     pub async fn call_raw(
         &mut self,
         handle: &str,

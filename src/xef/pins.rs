@@ -232,7 +232,7 @@ fn check_body(
             {
                 push(
                     format!(
-                        "A wire {} pin `{pin}` of {}, which has none: Control Expert will not import the section",
+                        "A wire {} pin `{pin}` of {}, which has none: Control Expert will not be able to analyze or export the section",
                         if side == Side::Input {
                             "ends on input"
                         } else {

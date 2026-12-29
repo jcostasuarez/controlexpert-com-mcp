@@ -31,7 +31,9 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 - **RMCP SDK**: upgraded to `rmcp 3.17.1` (eight fewer dependencies). A handler that panics is now answered with an error, and buffers of large stdio messages are released.
 
 ### Added
-- **Pins of FBD and LD blocks (`src/xef/pins.rs`)**: `CE2020` reports a pin or wire the block does not have, on any side, in sections, SFC parts and DFBs. Control Expert drops such a pin, or the whole section when a wire ends on it, and still analyzes with 0 errors. `CE2021` says which block types could not be checked because the file does not define them.
+- **`ce_project_check` (`src/check.rs`)**: validates a `.ZEF`/`.XEF`, imports it in a Control Expert session of its own, analyzes, builds, exports it again and compares the export with the file. It tells what failed and what Control Expert dropped without an error. It never connects to a PLC or the simulator.
+- **Messages of Control Expert (`src/messages.rs`)**: `ce_project_analyze` and `ce_project_check` return errors and warnings with their section, line, column and code, in any language of the editor. A project with errors is now a result (`ok: false`), not a failed call.
+- **Pins of FBD and LD blocks (`src/xef/pins.rs`)**: `CE2020` reports a pin or wire the block does not have, on any side, in sections, SFC parts and DFBs. Control Expert drops such a pin, or the whole section when a wire ends on it, and still analyzes with 0 errors when only the pin is lost. `CE2021` says which block types could not be checked because the file does not define them.
 - Library blocks defined in the file are known types and functions, so they no longer raise `CE1020` and `CE2005` warnings.
 - `ce_xef_validate` accepts `severity`, `offset` and `limit`, and lists errors first.
 
