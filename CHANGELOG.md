@@ -19,6 +19,8 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 - Without `CE_MCP_ALLOW_PLC_CONNECTION=1` the simulator must be on this computer (loopback address, `TCPIP` driver). Writes always check it.
 
 ### Changed
+- **One table of the places that name a variable (`src/xef/references.rs`)**: rename, delete, cross-references and the rename preview share it, and a test runs all of them on every place. The preview also lists the module that owns a Device DDT.
+- **One reader of operator screens and of file encodings (`src/xef/screen.rs`)**: replacing screens in Control Expert and querying or drawing them start from the same parsed content. An `.XFM` with a UTF-8 mark and invalid UTF-8 is now rejected instead of guessed.
 - **RMCP SDK**: upgraded to `rmcp 3.17.1` (eight fewer dependencies). A handler that panics is now answered with an error, and buffers of large stdio messages are released.
 
 ### Added

@@ -1,6 +1,8 @@
 //! Pure-Rust parser for Control Expert `.XEF`, `.ZEF`, `.XFM`, `.XSY`, `.XVM`, `.XDD`, `.XDB`, `.XST`, `.XBD`, `.XLD`, `.XTB`.
 
 use super::model::*;
+pub use super::screen::decode_screen_object_desc;
+use super::screen::screen_defs;
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -411,7 +413,7 @@ pub fn parse_xml(raw_xml: &str) -> Result<ProjectDoc> {
             "SFCProgram" => proj.sections.push(parse_sfc_program(child)),
             "LL984Program" => proj.sections.push(parse_ll984_program(child)),
             "animationTable" => proj.animation_tables.push(parse_anim_table(child)),
-            "IOScreen" => parse_io_screen(child, &mut proj.screens),
+            "IOScreen" => proj.screens.extend(screen_defs(child)),
             "settings" => parse_settings(child, &mut proj.settings),
             _ => {}
         }
@@ -435,7 +437,7 @@ fn opt_attr(node: roxmltree::Node, name: &str) -> Option<String> {
 
 /// Concatenates every direct text/CDATA child of `node` (roxmltree's `Node::text()` only returns
 /// the first one, which truncates content after an XML comment or processing instruction).
-fn element_text(node: roxmltree::Node) -> Option<String> {
+pub(super) fn element_text(node: roxmltree::Node) -> Option<String> {
     let mut out: Option<String> = None;
     for t in node.children().filter(|c| c.is_text()) {
         out.get_or_insert_with(String::new)
@@ -1194,200 +1196,6 @@ fn parse_comm(node: roxmltree::Node, hw: &mut HardwareInfo) {
         }
     }
 }
-
-fn parse_io_screen(node: roxmltree::Node, screens: &mut Vec<ScreenDef>) {
-    for child in elements(node) {
-        match child.tag_name().name() {
-            "screen" => screens.push(parse_screen_node(child, None)),
-            "family" => {
-                let fam = child.attribute("name").unwrap_or_default();
-                for s in elements(child) {
-                    if s.tag_name().name() == "screen" {
-                        screens.push(parse_screen_node(s, Some(fam)));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn parse_screen_node(node: roxmltree::Node, family: Option<&str>) -> ScreenDef {
-    let mut screen = ScreenDef {
-        name: node.attribute("name").unwrap_or_default().to_owned(),
-        family: family.map(str::to_owned),
-        fm_id: opt_attr(node, "FMId"),
-        width: node.attribute("screenX").and_then(|v| v.parse().ok()),
-        height: node.attribute("screenY").and_then(|v| v.parse().ok()),
-        bk_color: node.attribute("BKColor").and_then(|v| v.parse().ok()),
-        val_screen: node.attribute("valScreen").and_then(|v| v.parse().ok()),
-        comment: child_text(node, "comment"),
-        objects: Vec::new(),
-    };
-
-    for child in elements(node) {
-        if child.tag_name().name() != "object" {
-            continue;
-        }
-        let object_id = child.attribute("objectID").unwrap_or_default().to_owned();
-        let description = child
-            .attribute("description")
-            .unwrap_or_default()
-            .to_owned();
-        let decoded = decode_screen_object_desc(&description);
-        let mut links = Vec::new();
-        for link in elements(child) {
-            let role = link.tag_name().name();
-            if matches!(role, "varAnim" | "varPilot") {
-                links.push(ScreenVarLink {
-                    role: role.to_owned(),
-                    name: link.attribute("name").unwrap_or_default().to_owned(),
-                    type_name: link.attribute("typeName").unwrap_or_default().to_owned(),
-                    description: opt_attr(link, "description"),
-                });
-            }
-        }
-        let idx = screen.objects.len();
-        screen.objects.push(ScreenObject {
-            index: idx,
-            kind: if description.trim_start().starts_with('(') {
-                classify_bracketed_object_id(&object_id)
-            } else {
-                classify_screen_object_id(&object_id)
-            }
-            .to_owned(),
-            object_id,
-            description,
-            x: decoded.x,
-            y: decoded.y,
-            width: decoded.width,
-            height: decoded.height,
-            texts: decoded.texts,
-            links,
-        });
-    }
-    screen
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct DecodedScreenObject {
-    pub x: Option<i32>,
-    pub y: Option<i32>,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-    pub texts: Vec<String>,
-}
-
-/// Decodes Control Expert `<object description="..."/>` proprietary string format.
-/// Typically starts with integer coordinates (`x1 y1 x2 y2 ...`) and puts caption/texts between `|` separators.
-///
-/// Files written by Control Expert start with `(top,left,bottom,right)` instead, followed by
-/// styles and `|caption|font|`.
-pub fn decode_screen_object_desc(desc: &str) -> DecodedScreenObject {
-    if let Some(found) = decode_bracketed_desc(desc) {
-        return found;
-    }
-    let mut parts = desc.split('|');
-    let head = parts.next().unwrap_or("");
-    let nums: Vec<i32> = head
-        .split_whitespace()
-        .take(6)
-        .filter_map(|t| t.parse::<i32>().ok())
-        .collect();
-
-    let (x, y, w, h) = if nums.len() >= 4 {
-        // `x1 y1 x2 y2`: corner coordinates. Horizontal/vertical lines have a zero extent and
-        // reversed corners are normalised; subtraction saturates to avoid overflow on corrupt input.
-        let (x1, y1, x2, y2) = (nums[0], nums[1], nums[2], nums[3]);
-        (
-            Some(x1.min(x2)),
-            Some(y1.min(y2)),
-            Some(x2.saturating_sub(x1).saturating_abs()),
-            Some(y2.saturating_sub(y1).saturating_abs()),
-        )
-    } else {
-        (None, None, None, None)
-    };
-
-    let texts: Vec<String> = parts
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && !s
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '-' || c == ' ')
-        })
-        .map(str::to_owned)
-        .collect();
-
-    DecodedScreenObject {
-        x,
-        y,
-        width: w,
-        height: h,
-        texts,
-    }
-}
-
-fn decode_bracketed_desc(desc: &str) -> Option<DecodedScreenObject> {
-    let (rect, rest) = desc.trim_start().strip_prefix('(')?.split_once(')')?;
-    let nums: Vec<i32> = rect
-        .split(',')
-        .map(|t| t.trim().parse().ok())
-        .collect::<Option<_>>()?;
-    let [top, left, bottom, right] = nums[..] else {
-        return None;
-    };
-    let caption = rest.split('|').nth(1).map(str::trim).unwrap_or_default();
-    Some(DecodedScreenObject {
-        x: Some(left.min(right)),
-        y: Some(top.min(bottom)),
-        width: Some(right.saturating_sub(left).saturating_abs()),
-        height: Some(bottom.saturating_sub(top).saturating_abs()),
-        texts: if caption.is_empty() {
-            Vec::new()
-        } else {
-            vec![caption.to_owned()]
-        },
-    })
-}
-
-/// Object numbers seen in files written by Control Expert 15.1; the rest are
-/// reported as `widget`.
-fn classify_bracketed_object_id(id: &str) -> &'static str {
-    match id {
-        "10" => "line",
-        "11" => "rectangle",
-        "12" => "ellipse",
-        "14" => "polygon",
-        "15" => "text",
-        "18" => "button",
-        _ => "widget",
-    }
-}
-
-fn classify_screen_object_id(id: &str) -> &'static str {
-    match id {
-        "0" => "line",
-        "1" => "rectangle",
-        "2" => "rounded_rectangle",
-        "3" => "ellipse",
-        "4" => "polygon",
-        "5" => "polyline",
-        "6" => "arc",
-        "7" => "text",
-        "8" => "bitmap",
-        "9" => "button",
-        "10" => "numeric_display",
-        "11" => "bargraph",
-        "12" => "trend",
-        "13" => "message_list",
-        "14" => "group",
-        "15" => "lamp",
-        _ => "widget",
-    }
-}
-
 fn parse_settings(node: roxmltree::Node, out: &mut BTreeMap<String, String>) {
     for desc in node.descendants().filter(|n| n.is_element()) {
         if let (Some(name), Some(val)) = (

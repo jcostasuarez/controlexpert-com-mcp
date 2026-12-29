@@ -43,7 +43,7 @@ fn parses_module_export_with_screens_objects_and_variables() {
         }]
     );
     assert!(xfm.foreign.is_empty());
-    let [screen] = xfm.screens.as_slice() else {
+    let [screen] = xfm.content.screens.as_slice() else {
         panic!("one screen expected")
     };
     assert_eq!(screen.name(), "Pantalla");
@@ -104,8 +104,8 @@ fn rejects_non_xfm_documents_and_records_unknown_screen_children_as_foreign() {
     let odd =
         module_xfm(&SCREEN.replace("<object objectID=\"2\"", "<shape/><object objectID=\"2\""));
     let parsed = Xfm::parse(&odd).unwrap();
-    assert_eq!(parsed.screens.len(), 1);
-    assert_eq!(parsed.screens[0].objects.len(), 4);
+    assert_eq!(parsed.content.screens.len(), 1);
+    assert_eq!(parsed.content.screens[0].objects.len(), 4);
     assert_eq!(parsed.foreign, vec!["IOScreen/screen[Pantalla]/shape"]);
     assert_eq!(
         check_screens_only(&parsed, "HMI_SCREENS").unwrap_err().code,
@@ -208,13 +208,15 @@ fn decodes_utf16_le_utf16_be_and_windows_1252_xfm_files() {
     let le_path = dir.join("utf16le.XFM");
     std::fs::write(&le_path, &utf16_le).unwrap();
     let parsed_le = Xfm::read(&le_path).unwrap();
-    assert_eq!(parsed_le.screens[0].name(), "Pantalla");
+    assert_eq!(parsed_le.content.screens[0].name(), "Pantalla");
 
     // UTF-16 LE without BOM
     let le_nobom_path = dir.join("utf16le_nobom.XFM");
     std::fs::write(&le_nobom_path, &utf16_le[2..]).unwrap();
     assert_eq!(
-        Xfm::read(&le_nobom_path).unwrap().screens[0].objects.len(),
+        Xfm::read(&le_nobom_path).unwrap().content.screens[0]
+            .objects
+            .len(),
         4
     );
 
@@ -225,7 +227,10 @@ fn decodes_utf16_le_utf16_be_and_windows_1252_xfm_files() {
     }
     let be_path = dir.join("utf16be.XFM");
     std::fs::write(&be_path, &utf16_be).unwrap();
-    assert_eq!(Xfm::read(&be_path).unwrap().screens[0].name(), "Pantalla");
+    assert_eq!(
+        Xfm::read(&be_path).unwrap().content.screens[0].name(),
+        "Pantalla"
+    );
 
     // Windows-1252 with non-UTF-8 bytes (0xF3 = ó, 0x80 = €)
     let ascii_xml =
@@ -242,7 +247,7 @@ fn decodes_utf16_le_utf16_be_and_windows_1252_xfm_files() {
     std::fs::write(&cp_path, &cp1252).unwrap();
     let parsed_cp = Xfm::read(&cp_path).unwrap();
     assert!(
-        parsed_cp.screens[0].objects[1]
+        parsed_cp.content.screens[0].objects[1]
             .description
             .contains("módulo €")
     );

@@ -10,6 +10,7 @@ pub mod query;
 pub mod references;
 pub mod render;
 pub mod render_png;
+pub mod screen;
 pub mod st_lint;
 pub mod validate;
 pub mod xref;
