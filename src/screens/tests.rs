@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::Server;
 
 const HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <FMExchangeFile>
@@ -275,11 +276,11 @@ async fn case_insensitive_and_canonical_backup_collision_is_rejected() {
         let mock = crate::runtime::Runtime::start_mock(|_| {
             panic!("COM must never be invoked when backup_path collides with file_path")
         });
-        let initial = server.runtime.replace(mock);
+        let initial = server.session.runtime.replace(mock);
         initial.unwrap().shutdown().await.unwrap();
 
         let err = import(
-            &server,
+            &server.session,
             ScreensImport {
                 handle: "app:1".into(),
                 project: None,
@@ -294,7 +295,14 @@ async fn case_insensitive_and_canonical_backup_collision_is_rejected() {
         .unwrap_err();
         assert_eq!(err.code, "invalid_arguments");
         assert!(err.message.contains("backup_path"));
-        server.runtime.as_ref().unwrap().shutdown().await.unwrap();
+        server
+            .session
+            .runtime
+            .as_ref()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -305,7 +313,7 @@ async fn mock_server(
 ) -> Server {
     let mut server = Server::new("15.1").unwrap();
     let mock = crate::runtime::Runtime::start_mock(handler);
-    let initial = server.runtime.replace(mock);
+    let initial = server.session.runtime.replace(mock);
     initial.unwrap().shutdown().await.unwrap();
     server
 }
@@ -383,7 +391,7 @@ async fn replace_deletes_partial_remnant_before_restoring_backup_and_releases_ha
     .await;
 
     let err = import(
-        &server,
+        &server.session,
         ScreensImport {
             handle: "app:1".into(),
             project: None,
@@ -433,7 +441,14 @@ async fn replace_deletes_partial_remnant_before_restoring_backup_and_releases_ha
         vec!["mod:partial", "prog:1", "mod:orig", "mods:1", "proj:1"]
     );
 
-    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
+    server
+        .session
+        .runtime
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -495,7 +510,7 @@ async fn replace_wraps_post_import_errors_and_uses_unique_temp_verify_file() {
     .await;
 
     let err = import(
-        &server,
+        &server.session,
         ScreensImport {
             handle: "app:1".into(),
             project: None,
@@ -527,6 +542,13 @@ async fn replace_wraps_post_import_errors_and_uses_unique_temp_verify_file() {
         "input file mod.verify.XFM must never be overwritten or deleted"
     );
 
-    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
+    server
+        .session
+        .runtime
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

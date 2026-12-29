@@ -4,11 +4,12 @@
 
 use crate::{
     catalog::Catalog,
-    config::{Config, PathPolicy, ToolProfile},
-    error::{Error, Result as CeResult},
+    config::{Config, ToolProfile},
+    error::Result as CeResult,
     policy::ExecutionPolicy,
     prompts, resources,
-    runtime::{Action, Runtime},
+    runtime::Runtime,
+    session::ComSession,
     tools::{
         MAX_CONCURRENT_BLOCKING_JOBS, MIN_MAX_RESPONSE_BYTES, combined_tool_router,
         format_tool_result, format_tool_result_with_image, max_response_bytes_from_env,
@@ -28,12 +29,7 @@ use rmcp::{
     service::RequestContext,
 };
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
 pub const SERVER_NAME: &str = "controlexpert-com-mcp";
@@ -95,14 +91,10 @@ pub const READ_ONLY_HIDDEN_TOOLS: &[&str] = &[
     "ce_object_create",
 ];
 
-const PROJECT_FILENAME_GET: &str = "UnityProServer.IProject.ProjectFileName:get";
-
 #[derive(Clone)]
 pub struct Server {
-    pub catalog: Arc<Catalog>,
-    pub runtime: Option<Runtime>,
-    pub xef_cache: XefCache,
-    pub path_policy: Arc<PathPolicy>,
+    /// Everything needed to work with Control Expert, without the MCP layer.
+    pub session: ComSession,
     pub execution_policy: ExecutionPolicy,
     pub max_response_bytes: usize,
     pub protected_dirs: Vec<PathBuf>,
@@ -180,10 +172,12 @@ impl Server {
         }
 
         Ok(Self {
-            catalog,
-            runtime,
-            xef_cache: XefCache::new(),
-            path_policy,
+            session: ComSession {
+                catalog,
+                runtime,
+                xef_cache: XefCache::new(),
+                path_policy,
+            },
             execution_policy: ExecutionPolicy::from_env(),
             max_response_bytes: max_response_bytes_from_env(),
             protected_dirs,
@@ -225,90 +219,18 @@ impl Server {
         combined_tool_router()
     }
 
-    pub fn require_runtime(&self) -> CeResult<&Runtime> {
-        self.runtime
-            .as_ref()
-            .ok_or_else(|| Error::offline("COM runtime is disabled under --profile offline"))
-    }
-
-    pub(crate) async fn invoke(
-        &self,
-        handle: String,
-        api_id: &str,
-        args: BTreeMap<String, Value>,
-    ) -> CeResult<Value> {
-        let runtime = self.require_runtime()?;
-        let operation = self.catalog.prepare(api_id, &args)?;
-        runtime
-            .execute(Action::Call {
-                handle,
-                operation: Box::new(operation),
-                arguments: args,
-            })
-            .await
-    }
-
-    /// Invokes a catalogued COM API through `ce_api_call`, enforcing read-only
-    /// mode, write-path [`PathPolicy`] checks on all write/export/save/put path
-    /// parameters, and in-place `IProject*.Save` path protection.
-    pub async fn invoke_api_call(
-        &self,
-        handle: String,
-        api_id: &str,
-        args: BTreeMap<String, Value>,
-    ) -> CeResult<Value> {
-        self.path_policy
-            .require_writable(&format!("ce_api_call({api_id})"))?;
-        let operation = self.catalog.prepare(api_id, &args)?;
-        self.path_policy.check_api_call(&operation, &args)?;
-
-        if operation.name.eq_ignore_ascii_case("Save")
-            && operation.interface.contains("IProject")
-            && operation.kind == "method"
-        {
-            self.guard_inplace_project_save(&handle).await?;
-        }
-
-        let runtime = self.require_runtime()?;
-        runtime
-            .execute(Action::Call {
-                handle,
-                operation: Box::new(operation),
-                arguments: args,
-            })
-            .await
-    }
-
-    /// Queries `ProjectFileName` on `project_handle` and checks it against
-    /// [`PathPolicy`] before allowing an in-place `IProject.Save`.
-    pub(crate) async fn guard_inplace_project_save(&self, project_handle: &str) -> CeResult<()> {
-        let out = self
-            .invoke(
-                project_handle.to_owned(),
-                PROJECT_FILENAME_GET,
-                BTreeMap::new(),
-            )
-            .await?;
-        if let Some(file_name) = out["return"].as_str()
-            && !file_name.trim().is_empty()
-        {
-            self.path_policy.check_write_path(Path::new(file_name))?;
-        }
-        Ok(())
-    }
-
     fn build_instructions(&self) -> String {
         let enabled = self.enabled_tool_names();
         let has = |name: &str| enabled.contains(name);
 
         let mut lines = vec![format!(
             "EcoStruxure Control Expert (profile {}, tool_profile={}, read_only={}) offline-first & COM/UDE MCP server. {DISCLAIMER}",
-            self.catalog.profile.version,
+            self.session.catalog.profile.version,
             self.profile.as_str(),
-            self.path_policy.is_read_only()
+            self.session.path_policy.is_read_only()
         )];
 
-        if self.path_policy.is_read_only() {
+        if self.session.path_policy.is_read_only() {
             lines.push(
                 "- Running in --read-only mode: all mutating tools and disk writes are disabled."
                     .into(),
@@ -323,7 +245,7 @@ impl Server {
         if has("ce_xef_validate") {
             offline_steps.push("validate with `ce_xef_validate`");
         }
-        if !self.path_policy.is_read_only() && has("ce_xef_batch") {
+        if !self.session.path_policy.is_read_only() && has("ce_xef_batch") {
             offline_steps.push("edit atomically with `ce_xef_batch(dry_run=true)`");
         }
         let mut screen_tools = Vec::new();
@@ -452,7 +374,7 @@ impl ServerHandler for Server {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListPromptsResult, McpError>> + Send + '_ {
         let enabled = self.enabled_tool_names();
-        let ro = self.path_policy.is_read_only();
+        let ro = self.session.path_policy.is_read_only();
         std::future::ready(Ok(prompts::list_prompts_for_tools(&enabled, ro)))
     }
 
@@ -462,7 +384,7 @@ impl ServerHandler for Server {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<GetPromptResponse, McpError>> + Send + '_ {
         let enabled = self.enabled_tool_names();
-        let ro = self.path_policy.is_read_only();
+        let ro = self.session.path_policy.is_read_only();
         std::future::ready(prompts::get_prompt_for_tools(&request, &enabled, ro).map(Into::into))
     }
 }

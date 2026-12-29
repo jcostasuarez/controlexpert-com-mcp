@@ -15,6 +15,7 @@ pub mod runtime;
 pub mod screens;
 pub mod server;
 pub mod server_params;
+pub mod session;
 pub mod suggest;
 pub mod tools;
 pub mod versions;

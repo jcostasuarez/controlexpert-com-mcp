@@ -521,7 +521,7 @@ impl Runtime {
                     other => {
                         let out = (self.handler)(other)?;
                         let mut found = Vec::new();
-                        crate::com_scope::collect_objects(&out, &mut found);
+                        collect_objects(&out, &mut found);
                         for h in found {
                             if !self.objects.contains_key(&h) {
                                 self.next_id += 1;
@@ -660,6 +660,29 @@ impl Runtime {
         }
     }
 }
+/// Collects every `$object` handle in a COM result, at any depth: `return`,
+/// `outputs`, arrays and nested objects.
+pub(crate) fn collect_objects(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(handle)) = map.get("$object") {
+                found.push(handle.clone());
+            }
+            for (key, nested) in map {
+                if key != "$object" {
+                    collect_objects(nested, found);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_objects(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn closing_error() -> Error {
     Error::new(
         ErrorCode::RuntimeShuttingDown,

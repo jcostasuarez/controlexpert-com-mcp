@@ -68,14 +68,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = server.runtime.clone();
+    let runtime = server.session.runtime.clone();
     eprintln!(
         "{SERVER_NAME} {}: Control Expert {} ({}), profile={}, read_only={}, com_runtime={}, stdio transport, {RMCP_SDK_VERSION}",
         env!("CARGO_PKG_VERSION"),
-        server.catalog.profile.version,
+        server.session.catalog.profile.version,
         profile_match.as_str(),
         cfg.profile.as_str(),
-        server.path_policy.is_read_only(),
+        server.session.path_policy.is_read_only(),
         runtime.is_some(),
     );
 

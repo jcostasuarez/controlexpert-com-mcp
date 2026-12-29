@@ -3,8 +3,8 @@
 
 use crate::{
     error::{Error, ErrorCode, Result},
-    runtime::Action,
-    server::Server,
+    runtime::{Action, collect_objects},
+    session::ComSession,
 };
 use serde_json::{Value, json};
 
@@ -19,37 +19,14 @@ const PROJECT_GET: &str = "UnityProServer.IApplication.Project:get";
 /// out or panicked), the remaining handles are queued for release on the STA,
 /// so a write-access `IProject` never outlives the operation that took it.
 pub(crate) struct ComScope<'a> {
-    server: &'a Server,
+    session: &'a ComSession,
     held: Vec<String>,
 }
 
-/// Collects every `$object` handle in a COM result, at any depth: `return`,
-/// `outputs`, arrays and nested objects.
-pub(crate) fn collect_objects(value: &Value, found: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(Value::String(handle)) = map.get("$object") {
-                found.push(handle.clone());
-            }
-            for (key, nested) in map {
-                if key != "$object" {
-                    collect_objects(nested, found);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_objects(item, found);
-            }
-        }
-        _ => {}
-    }
-}
-
 impl<'a> ComScope<'a> {
-    pub fn new(server: &'a Server) -> Self {
+    pub fn new(session: &'a ComSession) -> Self {
         Self {
-            server,
+            session,
             held: Vec::new(),
         }
     }
@@ -80,7 +57,7 @@ impl<'a> ComScope<'a> {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), v.clone()))
             .collect();
-        let out = self.server.invoke(handle.to_owned(), api_id, map).await?;
+        let out = self.session.invoke(handle.to_owned(), api_id, map).await?;
         self.track(&out);
         Ok(out)
     }
@@ -146,7 +123,7 @@ impl<'a> ComScope<'a> {
     /// (including the one in flight) to `Drop`.
     pub async fn release(mut self) {
         while let Some(handle) = self.held.last().cloned() {
-            if let Some(rt) = &self.server.runtime {
+            if let Some(rt) = &self.session.runtime {
                 let _ = rt.execute(Action::Release { handle }).await;
             }
             self.held.pop();
@@ -159,7 +136,7 @@ impl Drop for ComScope<'_> {
         if !self.held.is_empty() {
             let mut handles = std::mem::take(&mut self.held);
             handles.reverse();
-            if let Some(rt) = &self.server.runtime {
+            if let Some(rt) = &self.session.runtime {
                 rt.release_detached(handles);
             }
         }

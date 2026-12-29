@@ -76,8 +76,8 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefDocExportParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
-        let path_policy = self.path_policy.clone();
+        let cache = self.session.xef_cache.clone();
+        let path_policy = self.session.path_policy.clone();
         self.result(
             run_blocking_with_ctx(
                 &self.blocking_sem,
@@ -136,11 +136,11 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefBatchParams>,
     ) -> CallToolResult {
-        if let Err(e) = self.path_policy.require_writable("ce_xef_batch") {
+        if let Err(e) = self.session.path_policy.require_writable("ce_xef_batch") {
             return self.result(Err(e));
         }
-        let cache = self.xef_cache.clone();
-        let path_policy = self.path_policy.clone();
+        let cache = self.session.xef_cache.clone();
+        let path_policy = self.session.path_policy.clone();
         let install_dir = self.resolved_install_dir.to_string_lossy().into_owned();
         self.result(
             run_blocking_with_ctx(&self.blocking_sem, &ctx, "ce_xef_batch", move |cancel| {
@@ -197,8 +197,8 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<XefVariablesCsvParams>,
     ) -> CallToolResult {
-        let cache = self.xef_cache.clone();
-        let path_policy = self.path_policy.clone();
+        let cache = self.session.xef_cache.clone();
+        let path_policy = self.session.path_policy.clone();
         let install_dir = self.resolved_install_dir.to_string_lossy().into_owned();
         self.result(
             run_blocking_with_ctx(

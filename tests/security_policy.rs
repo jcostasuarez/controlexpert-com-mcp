@@ -279,6 +279,7 @@ fn read_only_mode_hides_mutating_tools_and_blocks_writes() {
     let dir = temp_dir("ro");
     let target = dir.join("out.md");
     let err = srv
+        .session
         .path_policy
         .resolve_write(&target.to_string_lossy(), &["md"], false)
         .unwrap_err();
@@ -295,11 +296,11 @@ fn offline_profile_does_not_spawn_com_runtime_and_annotations_are_accurate() {
     })
     .unwrap();
     assert!(
-        offline.runtime.is_none(),
+        offline.session.runtime.is_none(),
         "offline profile must NOT spawn the COM STA runtime"
     );
     assert_eq!(
-        offline.require_runtime().err().unwrap().code,
+        offline.session.require_runtime().err().unwrap().code,
         "offline_mode"
     );
 
@@ -418,6 +419,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
             args.insert("varSaveParametersArray".to_owned(), json!([]));
         }
         let err = srv
+            .session
             .invoke_api_call("h:1".into(), api_id, args)
             .await
             .unwrap_err();
@@ -431,7 +433,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
 
     // ce_project_save(save_as=...) into protected dir fails before COM.
     let err = project_ops::project_save(
-        &srv,
+        &srv.session,
         ProjectSaveParams {
             handle: "app:1".into(),
             project: None,
@@ -445,7 +447,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
 
     // ce_project_export_xef outside allow-root fails before COM.
     let err = project_ops::project_export_xef(
-        &srv,
+        &srv.session,
         ProjectExportXefParams {
             handle: "app:1".into(),
             project: None,
@@ -467,6 +469,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
     })
     .unwrap();
     let err = ro_srv
+        .session
         .invoke_api_call(
             "h:1".into(),
             "UnityProServer.IProject.Name:get",
@@ -477,7 +480,7 @@ async fn ce_api_call_and_project_ops_enforce_path_policy_before_com() {
     assert_eq!(err.code, "read_only_mode");
 
     let err = project_ops::project_save(
-        &ro_srv,
+        &ro_srv.session,
         ProjectSaveParams {
             handle: "app:1".into(),
             project: None,

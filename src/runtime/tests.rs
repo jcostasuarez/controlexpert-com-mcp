@@ -1,5 +1,5 @@
 use super::*;
-use crate::com_scope::{ComScope, collect_objects};
+use crate::com_scope::ComScope;
 use crate::server::Server;
 use std::sync::atomic::AtomicUsize;
 
@@ -507,11 +507,11 @@ async fn com_scope_drop_releases_nested_handles_in_reverse_order() {
     });
 
     let mut server = Server::new("15.1").unwrap();
-    let initial = server.runtime.replace(mock);
+    let initial = server.session.runtime.replace(mock);
     initial.unwrap().shutdown().await.unwrap();
 
     let expected_release_order = {
-        let mut scope = ComScope::new(&server);
+        let mut scope = ComScope::new(&server.session);
         let _ = scope
             .call_raw("app:1", "UnityProServer.IApplication.Project:get", &[])
             .await
@@ -531,6 +531,7 @@ async fn com_scope_drop_releases_nested_handles_in_reverse_order() {
 
     // Any subsequent STA operation drains cleanup_rx before running.
     let _ = server
+        .session
         .runtime
         .as_ref()
         .unwrap()
@@ -538,7 +539,14 @@ async fn com_scope_drop_releases_nested_handles_in_reverse_order() {
         .await
         .unwrap();
     assert_eq!(*released.lock().unwrap(), expected_release_order);
-    server.runtime.as_ref().unwrap().shutdown().await.unwrap();
+    server
+        .session
+        .runtime
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
 }
 
 #[test]

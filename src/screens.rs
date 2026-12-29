@@ -6,7 +6,7 @@
 use crate::{
     com_scope::ComScope,
     error::{Error, ErrorCode, Result},
-    server::Server,
+    session::ComSession,
     xef::{
         parse::decode_xml_bytes,
         screen::{Screen, ScreenContent, elements},
@@ -429,11 +429,11 @@ fn is_empty_list(v: &Value) -> bool {
     v.is_null() || v.as_array().is_some_and(Vec::is_empty)
 }
 
-pub(crate) async fn export(server: &Server, p: ScreensExport) -> Result<Value> {
-    let path = server
+pub(crate) async fn export(session: &ComSession, p: ScreensExport) -> Result<Value> {
+    let path = session
         .path_policy
         .resolve_write(&p.file_path, &["xfm"], p.overwrite)?;
-    let mut scope = ComScope::new(server);
+    let mut scope = ComScope::new(session);
     let exported = async {
         let (_, _, module) = resolve_module(
             &mut scope,
@@ -463,8 +463,8 @@ pub(crate) async fn export(server: &Server, p: ScreensExport) -> Result<Value> {
     Ok(out)
 }
 
-pub(crate) async fn import(server: &Server, p: ScreensImport) -> Result<Value> {
-    server.path_policy.require_writable("ce_screens_import")?;
+pub(crate) async fn import(session: &ComSession, p: ScreensImport) -> Result<Value> {
+    session.path_policy.require_writable("ce_screens_import")?;
     let path = xfm_path(&p.file_path, true)?;
     let incoming = Xfm::read(&path)?;
     check_screens_only(&incoming, &p.module)?;
@@ -474,7 +474,7 @@ pub(crate) async fn import(server: &Server, p: ScreensImport) -> Result<Value> {
             if paths_refer_to_same_file(&candidate, &path) {
                 return Err(Error::invalid("backup_path must differ from file_path"));
             }
-            server.path_policy.resolve_write(b, &["xfm"], false)?
+            session.path_policy.resolve_write(b, &["xfm"], false)?
         }
         None => {
             let candidate = default_backup(&p.module)?;
@@ -487,10 +487,10 @@ pub(crate) async fn import(server: &Server, p: ScreensImport) -> Result<Value> {
     // Serialize the entire replace transaction (backup -> delete -> import /
     // partial-remnant cleanup + restore -> verify -> optional save -> release)
     // against all other COM calls and against graceful shutdown.
-    server
+    session
         .require_runtime()?
         .exclusive(async {
-            let mut scope = ComScope::new(server);
+            let mut scope = ComScope::new(session);
             let r = replace(&mut scope, &p, &path, &incoming, &backup).await;
             scope.release().await;
             r
