@@ -4,6 +4,15 @@ All notable changes to `controlexpert-com-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-30
+
+Upgrade recommended: 1.1.0 could call two different programs identical, and could break a project when renaming a variable used by an SFC transition.
+
+### Check when upgrading
+- `ce_xef_diff` returns a different result: read `summary.verdict`.
+- `ce_project_analyze` answers a project that has errors with `ok: false` and its `messages`, instead of failing the call.
+- Building while connected to a PLC also needs `CE_MCP_ALLOW_PLC_WRITE=1`, and the simulator must be on this computer unless `CE_MCP_ALLOW_PLC_CONNECTION=1`.
+
 ### Fixed
 - **`ce_xef_diff` no longer calls different programs identical (`src/xef/parts.rs`, `diff.rs`)**: it compared a summary that lacked the Ladder wiring, the order and conditions of the sections, the forced execution order, the task settings and the values of structure elements. It now compares the file itself, and what it does not recognise counts as logic. `summary.verdict` is `identical`, `same_logic`, `order_may_change` or `different_logic`; comments, drawing, configuration, screens and functional modules are listed apart. The export of an unchanged project from Control Expert is `same_logic`.
 - **SFC charts are part of the logic (`src/xef/parse.rs`, `xref.rs`, `edit.rs`)**: transitions, step actions, action times, step supervision times and jumps are modelled. Their variables count as used, an undeclared one is reported as `CE2005`, and rename and delete take them into account. Before, renaming a transition variable wrote a broken project and reported success.
@@ -115,6 +124,7 @@ First public release. Earlier versions (0.1.x) were never published; the **Chang
 ### Fixed
 - `ce_screens_import` listed each changed screen twice in `differences` when two or more screens changed.
 
+[1.2.0]: https://github.com/jcostasuarez/controlexpert-com-mcp/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/jcostasuarez/controlexpert-com-mcp/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/jcostasuarez/controlexpert-com-mcp/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/jcostasuarez/controlexpert-com-mcp/releases/tag/v0.2.0
