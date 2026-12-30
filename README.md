@@ -34,7 +34,7 @@ cargo build --release
 
 | Option | Description |
 |---|---|
-| `--profile <full\|offline\|compact>` | Exposed MCP tool profile: `full` (**44**), `offline` (**27**, skips spawning COM STA), or `compact` (**17** essential tools) |
+| `--profile <full\|offline\|compact>` | Exposed MCP tool profile: `full` (**44**), `offline` (**27**, skips spawning COM STA), or `compact` (**18** essential tools) |
 | `--offline-only` | Alias for `--profile offline` (hides COM session tools) |
 | `--read-only` | Read-only mode (also `CE_MCP_READ_ONLY=1`): hides/blocks all mutating tools and file exports |
 | `--ce-version <auto\|15.1>` | Control Expert profile version (`=` form supported): `auto` (default — auto-detects the highest supported local install and falls back to offline mode if none match) or an explicit version such as `15.1` |
